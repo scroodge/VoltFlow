@@ -97,7 +97,7 @@ power is 7 kW, and electricity costs 0.50 per kWh:
 | Estimated range | `usable energy / predicted consumption × 100`, with `usable energy = SOH-adjusted capacity × max(0, SOC − reserve SOC) / 100` | Projects distance from available battery energy above the car's range reserve (`cars.range_reserve_soc_percent`, 0–40%) and blended consumption. |
 | Range trip window | Newest trips until their distances reach ~50 km (`selectTripsWithinDistanceWindow`) | The recent-trip set every AI-range surface (Dashboard, `/vehicle`, Telegram, APK) blends. |
 | SOH-adjusted capacity | `C × clamp(SOH, 70, 105) / 100` | Adjusts usable capacity for measured battery health. |
-| Predicted consumption | `Σ(estimate × weight) / Σweight` | Blends current-trip, recent-trip, energy-derived, instantaneous-power, reported-range, and historical estimates. |
+| Predicted consumption | `clamp(Σ(estimate × weight) / Σweight × environment factor + parked overhead, 8, 60)` | Blends current-trip, recent-trip, energy-derived, SOC-derived driving, instantaneous-power, and historical estimates, then adds real preheating/parked SOC overhead (`usable battery × parked SOC drop / window distance`) over the ~50 km window. |
 | Instantaneous consumption input | `power kW / speed km/h × 100` | Converts live traction power and speed to kWh/100 km when speed is suitable. |
 | Reported-range consumption input | `(usable battery × SOC/100) / reported range × 100` | Derives the consumption implied by the car's own range figure. |
 | Environment adjustment | `predicted consumption × environment factor` | Applies bounded penalties for temperature, high speed, HVAC, and low tyre pressure. |
@@ -223,11 +223,12 @@ Owning source: [`charging-math.ts`](../src/features/charging/_domain/charging-ma
 
 | Displayed result | Formula or rule | Explanation |
 | --- | --- | --- |
-| AI estimated range | `available energy / predicted consumption × 100` | Same blended range model as Dashboard. |
-| Math range | `km per 1% SOC × current SOC` | Projects range directly from recent distance/SOC performance. If the SOC-delta window is unusable, falls back to `C / consumption kWh/100 km`. |
-| Kilometres per 1% SOC | `Σrecent distance / Σrecent SOC drop` | Uses newest usable trips covering a rolling roughly 50 km window; the current trip may use live distance and SOC. |
-| km/% fallback | `C / consumption kWh/100 km` | Capacity/consumption fallback when SOC deltas are insufficient. |
-| Distance since last charge | Sum of trip distance after the latest finished charge | Includes live ongoing-trip distance where appropriate. |
+| AI estimated range | `available energy / predicted consumption × 100` | Same blended range model as Dashboard, including SOC-derived driving consumption and preheating/parked SOC overhead over the rolling ~50 km window. |
+| Math range | `km per 1% SOC × max(0, current SOC − reserve SOC)` | Projects range directly from actual total SOC spent over the rolling ~50 km window. If the window yields `< 1%` SOC drop, falls back to `C / consumption kWh/100 km`. |
+| Kilometres per 1% SOC | `Σwindow distance / (Σdriving SOC drop + Σpreheat & parked SOC drop)` | Uses newest usable trips covering ~50 km (`measureSocDischargeWindow`), counting both in-trip SOC drops and inter-trip / post-trip parked drops (≤ 10% per gap; charging breaks the chain automatically). |
+| km/% fallback | `C / consumption kWh/100 km` | Capacity/consumption fallback when total SOC drop over the window is `< 1%`. |
+| Parked recent energy | `(C / km per 1% SOC) × 50 / 100` (fallback: `weighted avg consumption × 50 / 100`) | Shows real 50-km energy draw including preheating and parked drain when SOC data and battery capacity are available. |
+| Distance since last charge | Sum of trip distance after the latest finished charge | Uses server per-trip distances for trips starting after the latest finished charge. |
 | Ongoing trip distance | `max(stored trip distance, live trip distance)` | Keeps the displayed distance from moving backwards. |
 | Trip duration | `end time − start time` | Elapsed trip time. |
 | Current driving consumption | Raw current-trip consumption | Passed through from telemetry; not recalculated by the page. |

@@ -203,3 +203,41 @@ test("estimateRangeFromSoc applies the reserve too", () => {
 
   assert.ok(Math.abs(reserved.estimatedRangeKm - full.estimatedRangeKm * 0.9) < 1e-9);
 });
+
+test("winter preheating and parked SOC drain between trips lowers AI range estimate", () => {
+  // Two 25 km trips (50 km total) with 20 kWh/100km reported driving consumption.
+  // Driving SOC drop = 11% + 11% = 22%; parked/preheat gap between trips = 8% (79 -> 71).
+  const snapshot = {
+    ...baseSnapshot,
+    telemetry: { soc: 60, speed_kmh: 0, outside_temp_c: 20 },
+  };
+  const noParkedTrips = [
+    { avg_consumption_kwh_100km: 20, distance_km: 25, sample_count: 100, soc_start: 71, soc_end: 60, ended_at: "2026-12-16T08:00:00Z" },
+    { avg_consumption_kwh_100km: 20, distance_km: 25, sample_count: 100, soc_start: 82, soc_end: 71, ended_at: "2026-12-15T18:00:00Z" },
+  ];
+  const withParkedTrips = [
+    { avg_consumption_kwh_100km: 20, distance_km: 25, sample_count: 100, soc_start: 71, soc_end: 60, ended_at: "2026-12-16T08:00:00Z" },
+    { avg_consumption_kwh_100km: 20, distance_km: 25, sample_count: 100, soc_start: 90, soc_end: 79, ended_at: "2026-12-15T18:00:00Z" },
+  ];
+  const baseline = estimateVehicleRangeKm(snapshot, noParkedTrips, { batteryCapacityKwh: 45 });
+  const withParked = estimateVehicleRangeKm(snapshot, withParkedTrips, { batteryCapacityKwh: 45 });
+
+  // Parked overhead = 45 * 8 / 50 = +7.2 kWh/100km on top of driving forecast.
+  assert.ok(baseline.consumptionKwh100Km != null && withParked.consumptionKwh100Km != null);
+  assert.ok(Math.abs(withParked.consumptionKwh100Km - (baseline.consumptionKwh100Km + 7.2)) < 1e-9);
+  assert.ok(withParked.estimatedRangeKm != null && baseline.estimatedRangeKm != null);
+  assert.ok(withParked.estimatedRangeKm < baseline.estimatedRangeKm);
+});
+
+test("winter short trips with heavy preheating can exceed the old 42 kWh/100km cap", () => {
+  const snapshot = {
+    ...baseSnapshot,
+    telemetry: { soc: 42, speed_kmh: 0, outside_temp_c: -5 },
+  };
+  const winterTrips = [
+    { avg_consumption_kwh_100km: 32, distance_km: 25, sample_count: 100, soc_start: 62, soc_end: 42, ended_at: "2026-12-16T08:00:00Z" },
+    { avg_consumption_kwh_100km: 32, distance_km: 25, sample_count: 100, soc_start: 90, soc_end: 70, ended_at: "2026-12-15T18:00:00Z" },
+  ];
+  const estimate = estimateVehicleRangeKm(snapshot, winterTrips, { batteryCapacityKwh: 45.1 });
+  assert.ok(estimate.consumptionKwh100Km != null && estimate.consumptionKwh100Km > 42);
+});

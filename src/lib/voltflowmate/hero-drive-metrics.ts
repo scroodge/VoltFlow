@@ -4,6 +4,12 @@ import type {
   ChargingSessionRow,
 } from "@/types/database";
 import { sanitizeTripDistances } from "./trip-distance-plausibility.ts";
+import { weightedAvgConsumptionKwh100 } from "./trip-metrics.ts";
+import {
+  measureSocDischargeWindow,
+  MIN_SOC_DISCHARGE_DELTA_PERCENT,
+  SOC_DISCHARGE_WINDOW_KM,
+} from "./soc-discharge-window.ts";
 
 // Cloud summaries and daemon telemetry disagree on trip boundaries by up to a
 // few minutes (energydata rows start earlier and can end much later).
@@ -159,14 +165,6 @@ export function sumDistanceSinceCharge(
   return hasAny ? sum : 0;
 }
 
-// Math Distance window: walk trips back (newest first) until this much distance is
-// covered, so one junk micro-trip (0 km / 0% drop) can't knock the estimate down to
-// the consumption fallback. See BACKLOG.md "Math Distance: rolling ~50 km efficiency
-// window" for the measured comparison against the single-trip and capacity-based
-// alternatives.
-const MATH_RANGE_WINDOW_KM = 50;
-const MATH_RANGE_MIN_SOC_DELTA_PERCENT = 1;
-
 export type ResolveKmPerPercentSocInput = {
   /** Deduped trips, newest first (as returned by `bydmate_trips` ordered by started_at desc). */
   trips: VoltflowMateTripRow[];
@@ -175,79 +173,157 @@ export type ResolveKmPerPercentSocInput = {
   consumptionKwh100: number | null | undefined;
 };
 
-function tripSocDelta(
-  trip: VoltflowMateTripRow,
-  isCurrent: boolean,
-  liveSoc: number | null | undefined,
-): number | null {
-  const socStart = finiteNumber(trip.soc_start);
-  if (socStart == null) return null;
+export type KmPerPercentBasis =
+  | {
+      source: "window";
+      kmPerPercent: number;
+      distanceKm: number;
+      drivingSocDelta: number;
+      parkedSocDelta: number;
+      totalSocDelta: number;
+      tripCount: number;
+    }
+  | {
+      source: "consumption";
+      kmPerPercent: number;
+      batteryCapacityKwh: number;
+      consumptionKwh100: number;
+    };
 
-  if (!trip.ended_at) {
-    const currentSoc = isCurrent
-      ? (finiteNumber(liveSoc) ?? finiteNumber(trip.soc_end))
-      : finiteNumber(trip.soc_end);
-    return currentSoc != null ? socStart - currentSoc : null;
+export type ParkedWindowEnergy = {
+  energyKwh: number;
+  consumptionKwh100: number;
+  distanceKm: number;
+  totalSocDelta: number | null;
+  fromSocWindow: boolean;
+};
+
+/**
+ * Resolves measured km per 1% SOC over the rolling ~50 km trip window using
+ * actual total battery SOC spent (driving SOC drop + preheating / parked drain
+ * between trips and post-trip live SOC drop, breaking automatically at charges).
+ * Falls back to `batteryCapacityKwh / consumptionKwh100` only when the window
+ * yields less than 1% total SOC drop.
+ */
+export function resolveKmPerPercentSocDetails(
+  input: ResolveKmPerPercentSocInput,
+): KmPerPercentBasis | null {
+  const { trips, liveSoc, batteryCapacityKwh, consumptionKwh100 } = input;
+  const latestTrip = trips[0] ?? null;
+  const socWindow = measureSocDischargeWindow(
+    trips,
+    liveSoc,
+    SOC_DISCHARGE_WINDOW_KM,
+  );
+
+  if (
+    socWindow.distanceKm > 0 &&
+    socWindow.totalSocDelta >= MIN_SOC_DISCHARGE_DELTA_PERCENT
+  ) {
+    const kmPerPercent = socWindow.distanceKm / socWindow.totalSocDelta;
+    if (Number.isFinite(kmPerPercent) && kmPerPercent > 0) {
+      return {
+        source: "window",
+        kmPerPercent,
+        distanceKm: socWindow.distanceKm,
+        drivingSocDelta: socWindow.drivingSocDelta,
+        parkedSocDelta: socWindow.parkedSocDelta,
+        totalSocDelta: socWindow.totalSocDelta,
+        tripCount: socWindow.tripCount,
+      };
+    }
   }
 
-  const socEnd = finiteNumber(trip.soc_end);
-  return socEnd != null ? socStart - socEnd : null;
+  const capacity = finiteNumber(batteryCapacityKwh);
+  const liveConsumption = finiteNumber(consumptionKwh100);
+  const tripConsumption = finiteNumber(latestTrip?.avg_consumption_kwh_100km);
+  const fallbackConsumption =
+    liveConsumption != null && liveConsumption > 0
+      ? liveConsumption
+      : tripConsumption;
+  const kmPerPercent = resolveKmPerPercentFromConsumption(
+    capacity,
+    fallbackConsumption,
+  );
+  if (kmPerPercent != null && capacity != null && fallbackConsumption != null) {
+    return {
+      source: "consumption",
+      kmPerPercent,
+      batteryCapacityKwh: capacity,
+      consumptionKwh100: fallbackConsumption,
+    };
+  }
+
+  return null;
 }
 
 export function resolveKmPerPercentSoc(
   input: ResolveKmPerPercentSocInput,
 ): number | null {
-  const { trips, liveSoc, batteryCapacityKwh, consumptionKwh100 } = input;
-  const latestTrip = trips[0] ?? null;
-  if (!latestTrip)
-    return resolveKmPerPercentFromConsumption(
-      batteryCapacityKwh,
-      consumptionKwh100,
-    );
-
-  let totalDistance = 0;
-  let totalSocDelta = 0;
-
-  for (
-    let i = 0;
-    i < trips.length && totalDistance < MATH_RANGE_WINDOW_KM;
-    i += 1
-  ) {
-    const trip = trips[i];
-    const isCurrent = i === 0;
-    const distance = tripDistanceKm(trip);
-    const socDelta = tripSocDelta(trip, isCurrent, liveSoc);
-
-    // Skip trips with missing or non-driving-adjacent data rather than aborting the
-    // walk, so a handful of junk entries don't starve the window of real distance.
-    if (distance == null || distance < 0 || socDelta == null || socDelta <= 0)
-      continue;
-
-    totalDistance += distance;
-    totalSocDelta += socDelta;
-  }
-
-  if (totalDistance > 0 && totalSocDelta >= MATH_RANGE_MIN_SOC_DELTA_PERCENT) {
-    const kmPerPercent = totalDistance / totalSocDelta;
-    if (Number.isFinite(kmPerPercent) && kmPerPercent > 0) return kmPerPercent;
-  }
-
-  return resolveKmPerPercentFromConsumption(
-    batteryCapacityKwh,
-    consumptionKwh100 ?? latestTrip.avg_consumption_kwh_100km,
-  );
+  return resolveKmPerPercentSocDetails(input)?.kmPerPercent ?? null;
 }
 
 /**
- * Trips (newest first) covering the same rolling ~50 km window Math Distance uses,
- * for callers (AI Distance) that want to blend consumption over recent driving
- * instead of a single latest trip. Unlike `resolveKmPerPercentSoc`'s internal walk,
- * this selects by raw distance only — a trip missing SOC data still counts toward
- * the window, since AI Distance's own consumption filters (not SOC) decide what it uses.
+ * Resolves 50-km energy consumption for the parked hero tile. Prefers actual
+ * SOC-derived consumption over the ~50 km window (including preheating and
+ * parked drain) when battery capacity and SOC deltas are available; otherwise
+ * falls back to distance-weighted trip consumption.
+ */
+export function resolveParkedWindowEnergy({
+  kmPerPercentBasis,
+  rangeEstimateTrips,
+  batteryCapacityKwh,
+}: {
+  kmPerPercentBasis: KmPerPercentBasis | null;
+  rangeEstimateTrips: VoltflowMateTripRow[];
+  batteryCapacityKwh: number | null | undefined;
+}): ParkedWindowEnergy | null {
+  const capacity = finiteNumber(batteryCapacityKwh);
+  if (
+    kmPerPercentBasis?.source === "window" &&
+    capacity != null &&
+    capacity > 0 &&
+    kmPerPercentBasis.kmPerPercent > 0
+  ) {
+    const consumptionKwh100 = capacity / kmPerPercentBasis.kmPerPercent;
+    if (Number.isFinite(consumptionKwh100) && consumptionKwh100 > 0) {
+      return {
+        energyKwh: consumptionKwh100 / 2,
+        consumptionKwh100,
+        distanceKm: kmPerPercentBasis.distanceKm,
+        totalSocDelta: kmPerPercentBasis.totalSocDelta,
+        fromSocWindow: true,
+      };
+    }
+  }
+
+  const avg = weightedAvgConsumptionKwh100(rangeEstimateTrips);
+  if (avg != null && avg > 0) {
+    const distanceKm = rangeEstimateTrips.reduce(
+      (sum, trip) => sum + Math.max(0, tripDistanceKm(trip) ?? 0),
+      0,
+    );
+    return {
+      energyKwh: avg / 2,
+      consumptionKwh100: avg,
+      distanceKm,
+      totalSocDelta: null,
+      fromSocWindow: false,
+    };
+  }
+
+  return null;
+}
+
+/**
+ * Trips (newest first) covering a rolling ~50 km window for AI Distance to blend
+ * consumption over recent driving instead of a single latest trip. Selects by raw
+ * distance only — a trip missing SOC data still counts toward the window, since AI
+ * Distance applies its own consumption filters, not SOC.
  */
 export function selectTripsWithinDistanceWindow(
   trips: VoltflowMateTripRow[],
-  windowKm: number = MATH_RANGE_WINDOW_KM,
+  windowKm: number = SOC_DISCHARGE_WINDOW_KM,
 ): VoltflowMateTripRow[] {
   const selected: VoltflowMateTripRow[] = [];
   let total = 0;
@@ -297,23 +373,33 @@ export function computeHeroDriveMetrics({
 }): {
   distanceSinceChargeKm: number | null;
   kmPerPercentSoc: number | null;
-  /** Same rolling ~50 km window as kmPerPercentSoc, for AI Distance to blend over instead of one trip. */
+  kmPerPercentBasis: KmPerPercentBasis | null;
+  parkedWindowEnergy: ParkedWindowEnergy | null;
+  /** Rolling ~50 km window shared by AI Distance and Math Distance. */
   rangeEstimateTrips: VoltflowMateTripRow[];
 } {
   const lastCharge = findLastFinishedChargeSession(sessions, carId);
   const anchorStoppedAt =
     lastCharge?.stopped_at ?? lastCharge?.started_at ?? null;
   const dedupedTrips = cleanTrips(trips);
+  const rangeEstimateTrips = selectTripsWithinDistanceWindow(dedupedTrips);
+  const kmPerPercentBasis = resolveKmPerPercentSocDetails({
+    trips: dedupedTrips,
+    liveSoc: snapshot.telemetry.soc,
+    batteryCapacityKwh,
+    consumptionKwh100: snapshot.telemetry.current_trip_consumption_kwh_100km,
+  });
 
   return {
     distanceSinceChargeKm: sumDistanceSinceCharge(dedupedTrips, anchorStoppedAt),
-    kmPerPercentSoc: resolveKmPerPercentSoc({
-      trips: dedupedTrips,
-      liveSoc: snapshot.telemetry.soc,
+    kmPerPercentSoc: kmPerPercentBasis?.kmPerPercent ?? null,
+    kmPerPercentBasis,
+    parkedWindowEnergy: resolveParkedWindowEnergy({
+      kmPerPercentBasis,
+      rangeEstimateTrips,
       batteryCapacityKwh,
-      consumptionKwh100: snapshot.telemetry.current_trip_consumption_kwh_100km,
     }),
-    rangeEstimateTrips: selectTripsWithinDistanceWindow(dedupedTrips),
+    rangeEstimateTrips,
   };
 }
 

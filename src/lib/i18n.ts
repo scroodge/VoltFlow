@@ -799,10 +799,10 @@ export const dictionaries = {
         power: "Power",
         aiRange: "AI Range",
         aiRangeHint:
-          "Blended estimate from your last ~50 km of driving, temperature, and speed",
+          "Blended estimate from your last ~50 km (including preheating & parked drain), temperature, and speed",
         mathRange: "Math Range",
         mathRangeHint:
-          "Distance left at your measured efficiency over the last ~50 km",
+          "Distance left from actual SOC used over the last ~50 km (including preheating & parked drain)",
         carPromise: "Car Promise",
         carPromiseHint:
           "The car's own range display, corrected by your trust factor {factor} learned from {count} graded discharge cycles",
@@ -831,7 +831,8 @@ export const dictionaries = {
           },
           kmPerPercent: {
             title: "km per 1%",
-            formula: "distance in recent window ÷ SOC used",
+            formula: "distance (~50 km) ÷ (driving SOC + preheat & parked)",
+            fallbackFormula: "battery capacity ÷ consumption",
           },
           sinceCharge: {
             title: "Since last charge",
@@ -839,7 +840,7 @@ export const dictionaries = {
           },
           recentEnergy: {
             title: "Recent energy",
-            formula: "average consumption × 50 km ÷ 100",
+            formula: "actual consumption (incl. parked) × 50 km ÷ 100",
           },
         },
         rows: {
@@ -849,9 +850,13 @@ export const dictionaries = {
           usableBattery: "Usable battery",
           usableEnergy: "Usable energy",
           environmentFactor: "Environment factor",
+          parkedConsumption: "Preheating & parked",
           consumption: "Blended consumption",
           fallbackConsumption: "Fallback consumption",
-          tripWindowDistance: "Trip window distance",
+          tripWindowDistance: "Distance (~50 km)",
+          drivingSocDelta: "Driving SOC",
+          parkedSocDelta: "Preheating & parked",
+          totalSocDelta: "Total SOC used",
           socDelta: "SOC used",
           kmPerPercent: "Measured km per 1%",
           lastChargeEnded: "Last charge ended",
@@ -2529,10 +2534,10 @@ export const dictionaries = {
         power: "Магутнасць",
         aiRange: "AI запас ходу",
         aiRangeHint:
-          "Ацэнка на аснове апошніх ~50 км язды, тэмпературы і хуткасці",
+          "Ацэнка на аснове апошніх ~50 км (з улікам прагрэву і стаянкі), тэмпературы і хуткасці",
         mathRange: "Мат. запас ходу",
         mathRangeHint:
-          "Адлегласць пры вымеранай эфектыўнасці за апошнія ~50 км",
+          "Адлегласць па рэальным расходзе SOC за апошнія ~50 км (з улікам прагрэву і стаянкі)",
         carPromise: "Прогназ аўто",
         carPromiseHint:
           "Запас ходу па ўласным паказанні аўто, скалікаваны на каэфіцыент даверу {factor} з {count} ацэненых цыклаў разраду",
@@ -2561,7 +2566,8 @@ export const dictionaries = {
           },
           kmPerPercent: {
             title: "км за 1%",
-            formula: "адлегласць апошняга акна ÷ выкарыстаны SOC",
+            formula: "дыстанцыя (~50 км) ÷ (SOC у руху + прагрэў і стаянка)",
+            fallbackFormula: "ёмістасць батарэі ÷ расход",
           },
           sinceCharge: {
             title: "Пасля зарадкі",
@@ -2569,7 +2575,7 @@ export const dictionaries = {
           },
           recentEnergy: {
             title: "Нядаўняя энергія",
-            formula: "сярэдні расход × 50 км ÷ 100",
+            formula: "рэальны расход (са стаянкай) × 50 км ÷ 100",
           },
         },
         rows: {
@@ -2579,9 +2585,13 @@ export const dictionaries = {
           usableBattery: "Даступная батарэя",
           usableEnergy: "Даступная энергія",
           environmentFactor: "Каэфіцыент асяроддзя",
+          parkedConsumption: "Прагрэў і стаянка",
           consumption: "Змешаны расход",
           fallbackConsumption: "Рэзервовы расход",
-          tripWindowDistance: "Адлегласць акна",
+          tripWindowDistance: "Дыстанцыя (~50 км)",
+          drivingSocDelta: "SOC у руху",
+          parkedSocDelta: "Прагрэў і стаянка",
+          totalSocDelta: "Усяго патрачана SOC",
           socDelta: "Выкарыстаны SOC",
           kmPerPercent: "Вымераныя км за 1%",
           lastChargeEnded: "Апошняя зарадка завершана",
@@ -4263,10 +4273,10 @@ export const dictionaries = {
         power: "Мощность",
         aiRange: "AI запас хода",
         aiRangeHint:
-          "Оценка на основе последних ~50 км езды, температуры и скорости",
+          "Оценка на основе последних ~50 км (с учётом прогрева и стоянки), температуры и скорости",
         mathRange: "Мат. запас хода",
         mathRangeHint:
-          "Расстояние при измеренной эффективности за последние ~50 км",
+          "Расстояние по реальному расходу SOC за последние ~50 км (с учётом прогрева и стоянки)",
         carPromise: "Прогноз авто",
         carPromiseHint:
           "Запас хода по собственному показанию авто, скорректированный на коэффициент доверия {factor} из {count} оценённых циклов разряда",
@@ -4295,7 +4305,8 @@ export const dictionaries = {
           },
           kmPerPercent: {
             title: "км за 1%",
-            formula: "расстояние последнего окна ÷ использованный SOC",
+            formula: "дистанция (~50 км) ÷ (SOC в движении + прогрев и стоянка)",
+            fallbackFormula: "ёмкость батареи ÷ расход",
           },
           sinceCharge: {
             title: "После зарядки",
@@ -4303,7 +4314,7 @@ export const dictionaries = {
           },
           recentEnergy: {
             title: "Недавняя энергия",
-            formula: "средний расход × 50 км ÷ 100",
+            formula: "реальный расход (со стоянкой) × 50 км ÷ 100",
           },
         },
         rows: {
@@ -4313,9 +4324,13 @@ export const dictionaries = {
           usableBattery: "Доступная батарея",
           usableEnergy: "Доступная энергия",
           environmentFactor: "Коэффициент среды",
+          parkedConsumption: "Прогрев и стоянка",
           consumption: "Смешанный расход",
           fallbackConsumption: "Резервный расход",
-          tripWindowDistance: "Расстояние окна",
+          tripWindowDistance: "Дистанция (~50 км)",
+          drivingSocDelta: "SOC в движении",
+          parkedSocDelta: "Прогрев и стоянка",
+          totalSocDelta: "Всего потрачено SOC",
           socDelta: "Использованный SOC",
           kmPerPercent: "Измеренные км за 1%",
           lastChargeEnded: "Последняя зарядка завершена",

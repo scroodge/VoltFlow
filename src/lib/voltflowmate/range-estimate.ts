@@ -1,11 +1,15 @@
 import { tripNetConsumptionKwh100, weightedAvgConsumptionKwh100 } from "./trip-metrics.ts";
+import {
+  measureSocDischargeWindow,
+  MIN_SOC_DISCHARGE_DELTA_PERCENT,
+} from "./soc-discharge-window.ts";
 import type { VoltflowMateLiveSnapshotRow, VoltflowMateTripRow } from "@/types/database";
 
 type RangeEstimateSnapshot = Pick<VoltflowMateLiveSnapshotRow, "telemetry" | "diplus">;
 
 const DEFAULT_CONSUMPTION_KWH_100KM = 18.5;
 const MIN_FORECAST_CONSUMPTION_KWH_100KM = 8;
-const MAX_FORECAST_CONSUMPTION_KWH_100KM = 42;
+const MAX_FORECAST_CONSUMPTION_KWH_100KM = 60;
 const MIN_PLAUSIBLE_BATTERY_KWH = 10;
 const MAX_PLAUSIBLE_BATTERY_KWH = 200;
 
@@ -100,7 +104,11 @@ export function estimateVehicleRangeKm(
   }
   const usableEnergyKwh =
     usableBatteryKwh * (Math.max(0, clamp(soc, 0, 100) - validReserveSoc(options.reserveSocPercent)) / 100);
-  const consumptionKwh100Km = estimateConsumptionKwh100Km(snapshot, recentTrips);
+  const consumptionKwh100Km = estimateConsumptionKwh100Km(
+    snapshot,
+    recentTrips,
+    usableBatteryKwh,
+  );
 
   if (consumptionKwh100Km == null || consumptionKwh100Km <= 0) {
     return { estimatedRangeKm: null, consumptionKwh100Km: null };
@@ -110,6 +118,19 @@ export function estimateVehicleRangeKm(
     estimatedRangeKm: (usableEnergyKwh / consumptionKwh100Km) * 100,
     consumptionKwh100Km,
   };
+}
+
+export function parkedOverheadConsumptionKwh100(
+  recentTrips: VoltflowMateTripRow[],
+  usableBatteryKwh: number | null | undefined,
+  liveSoc?: number | null,
+): number {
+  const usable = validNumber(usableBatteryKwh);
+  if (usable == null || usable <= 0) return 0;
+  const socWindow = measureSocDischargeWindow(recentTrips, liveSoc);
+  if (socWindow.distanceKm <= 0 || socWindow.parkedSocDelta <= 0) return 0;
+  const overhead = (usable * socWindow.parkedSocDelta) / socWindow.distanceKm;
+  return Number.isFinite(overhead) && overhead > 0 ? overhead : 0;
 }
 
 export function estimateRangeFromSoc({
@@ -140,8 +161,18 @@ export function estimateRangeFromSoc({
       );
     }),
   );
-  const consumptionKwh100Km = tripAverage ?? userMedianConsumption(recentTrips);
   const usableBatteryKwh = resolveUsableBatteryKwh(batteryCapacityKwh, null);
+  const parkedOverhead = parkedOverheadConsumptionKwh100(
+    recentTrips,
+    usableBatteryKwh,
+    validSoc,
+  );
+  const baseConsumption = tripAverage ?? userMedianConsumption(recentTrips);
+  const consumptionKwh100Km = clamp(
+    baseConsumption + parkedOverhead,
+    MIN_FORECAST_CONSUMPTION_KWH_100KM,
+    MAX_FORECAST_CONSUMPTION_KWH_100KM,
+  );
   if (usableBatteryKwh == null) {
     return { estimatedRangeKm: null, consumptionKwh100Km: null };
   }
@@ -158,6 +189,7 @@ export function estimateRangeFromSoc({
 export function estimateConsumptionKwh100Km(
   snapshot: RangeEstimateSnapshot,
   recentTrips: VoltflowMateTripRow[],
+  usableBatteryKwh?: number | null,
 ) {
   const telemetry = snapshot.telemetry;
   const estimates: WeightedConsumption[] = [];
@@ -210,6 +242,28 @@ export function estimateConsumptionKwh100Km(
     reliableCount += 1;
   }
 
+  const validUsableBattery = validNumber(usableBatteryKwh);
+  const socWindow = measureSocDischargeWindow(recentTrips, telemetry.soc);
+  if (
+    validUsableBattery != null &&
+    validUsableBattery > 0 &&
+    socWindow.distanceKm > 0 &&
+    socWindow.drivingSocDelta >= MIN_SOC_DISCHARGE_DELTA_PERCENT
+  ) {
+    const socDrivingConsumption =
+      (validUsableBattery * socWindow.drivingSocDelta) / socWindow.distanceKm;
+    if (
+      socDrivingConsumption >= MIN_FORECAST_CONSUMPTION_KWH_100KM &&
+      socDrivingConsumption <= MAX_FORECAST_CONSUMPTION_KWH_100KM
+    ) {
+      estimates.push({
+        value: socDrivingConsumption,
+        weight: clamp(socWindow.distanceKm / 20, 0.4, 2.0),
+      });
+      reliableCount += 1;
+    }
+  }
+
   const speedKmh = validNumber(telemetry.speed_kmh);
   const powerKw = validNumber(telemetry.power_kw);
   if (speedKmh != null && speedKmh >= 12 && powerKw != null && powerKw > 0) {
@@ -227,8 +281,16 @@ export function estimateConsumptionKwh100Km(
     estimates.reduce((sum, estimate) => sum + estimate.value * estimate.weight, 0) /
     estimates.reduce((sum, estimate) => sum + estimate.weight, 0);
 
+  const parkedOverhead =
+    validUsableBattery != null &&
+    validUsableBattery > 0 &&
+    socWindow.distanceKm > 0 &&
+    socWindow.parkedSocDelta > 0
+      ? (validUsableBattery * socWindow.parkedSocDelta) / socWindow.distanceKm
+      : 0;
+
   return clamp(
-    weightedConsumption * environmentConsumptionFactor(snapshot),
+    weightedConsumption * environmentConsumptionFactor(snapshot) + parkedOverhead,
     MIN_FORECAST_CONSUMPTION_KWH_100KM,
     MAX_FORECAST_CONSUMPTION_KWH_100KM,
   );

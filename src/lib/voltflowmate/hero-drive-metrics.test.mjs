@@ -9,6 +9,8 @@ import {
   formatHeroDistanceKm,
   formatKmPerPercent,
   resolveKmPerPercentSoc,
+  resolveKmPerPercentSocDetails,
+  resolveParkedWindowEnergy,
   selectTripsWithinDistanceWindow,
   sumDistanceSinceCharge,
   tripDistanceKm,
@@ -157,21 +159,69 @@ test("resolveKmPerPercentSoc falls back to consumption when SOC delta is too sma
   assert.ok(kmPerPercent != null && Math.abs(kmPerPercent - 3) < 0.001);
 });
 
-test("resolveKmPerPercentSoc sums a window of trips instead of just the latest", () => {
+test("resolveKmPerPercentSoc sums a ~50 km window including inter-trip preheating/parked SOC drain", () => {
   // Newest first, as bydmate_trips is queried (started_at desc).
+  // Driving SOC: 5% + 10% + 20% = 35%.
+  // Inter-trip parked/preheat gaps: (57 - 55) = 2% before t3, (70 - 67) = 3% before t2 -> 5%.
+  // Total: 60 km / (35% + 5%) = 60 / 40 = 1.5 km/%.
   const trips = [
-    { ...baseTrip, id: "t3", distance_km: 10, soc_start: 60, soc_end: 55 },
-    { ...baseTrip, id: "t2", distance_km: 20, soc_start: 70, soc_end: 60 },
+    { ...baseTrip, id: "t3", distance_km: 10, soc_start: 55, soc_end: 50 },
+    { ...baseTrip, id: "t2", distance_km: 20, soc_start: 67, soc_end: 57 },
     { ...baseTrip, id: "t1", distance_km: 30, soc_start: 90, soc_end: 70 },
   ];
-  // Total: 60 km / 35% = 1.714... km per %
-  const kmPerPercent = resolveKmPerPercentSoc({
+  const details = resolveKmPerPercentSocDetails({
     trips,
-    liveSoc: null,
+    liveSoc: 50,
     batteryCapacityKwh: 45,
     consumptionKwh100: null,
   });
-  assert.ok(kmPerPercent != null && Math.abs(kmPerPercent - 60 / 35) < 0.001);
+  assert.equal(details?.source, "window");
+  assert.equal(details?.distanceKm, 60);
+  assert.equal(details?.drivingSocDelta, 35);
+  assert.equal(details?.parkedSocDelta, 5);
+  assert.equal(details?.totalSocDelta, 40);
+  assert.ok(details != null && Math.abs(details.kmPerPercent - 1.5) < 0.001);
+});
+
+test("resolveKmPerPercentSoc breaks parked gaps at charging sessions and includes post-trip live drain", () => {
+  // Cycle 2 (after charge to ~99%): t3 drove 5 km (93.1 -> 90.0), preheat 1.8% from t2 (94.9 -> 93.1),
+  // liveSoc now 88.5 -> 1.5% post-trip preheat.
+  // Between t1 (ended 28.7) and t2 (started 98.2) was a charge -> gap is negative -> 0.
+  const trips = [
+    { ...baseTrip, id: "t3", distance_km: 5, soc_start: 93.1, soc_end: 90.0 },
+    { ...baseTrip, id: "t2", distance_km: 5.4, soc_start: 98.2, soc_end: 94.9 },
+    { ...baseTrip, id: "t1", distance_km: 40, soc_start: 60.0, soc_end: 28.7 },
+  ];
+  const details = resolveKmPerPercentSocDetails({
+    trips,
+    liveSoc: 88.5,
+    batteryCapacityKwh: 45.1,
+    consumptionKwh100: null,
+  });
+  assert.equal(details?.source, "window");
+  assert.ok(details != null && Math.abs(details.distanceKm - 50.4) < 0.001);
+  assert.ok(details != null && Math.abs(details.drivingSocDelta - (3.1 + 3.3 + 31.3)) < 0.001);
+  assert.ok(details != null && Math.abs(details.parkedSocDelta - (1.5 + 1.8)) < 0.001);
+});
+
+test("resolveKmPerPercentSoc ignores implausible >10% gaps and SOC-less offline drives between trips", () => {
+  const trips = [
+    { ...baseTrip, id: "t3", distance_km: 10, soc_start: 40, soc_end: 35 },
+    // 25% missing SOC drop -> unrecorded drive, not parked drain.
+    { ...baseTrip, id: "t2", distance_km: 15, soc_start: 70, soc_end: 65 },
+    // SOC-less energydata orphan between t2 and t1 explains the 5% gap as driving.
+    { ...baseTrip, id: "orphan", source: "byd_energydata", distance_km: 12, soc_start: null, soc_end: null },
+    { ...baseTrip, id: "t1", distance_km: 30, soc_start: 90, soc_end: 75 },
+  ];
+  const details = resolveKmPerPercentSocDetails({
+    trips,
+    liveSoc: 35,
+    batteryCapacityKwh: 45,
+    consumptionKwh100: null,
+  });
+  assert.equal(details?.source, "window");
+  assert.equal(details?.drivingSocDelta, 25);
+  assert.equal(details?.parkedSocDelta, 0);
 });
 
 test("resolveKmPerPercentSoc skips a junk latest trip and keeps walking older ones", () => {
@@ -206,6 +256,27 @@ test("resolveKmPerPercentSoc stops once the window reaches ~50 km", () => {
     consumptionKwh100: null,
   });
   assert.ok(kmPerPercent != null && Math.abs(kmPerPercent - 55 / 30) < 0.001);
+});
+
+test("resolveParkedWindowEnergy derives 50 km energy from real SOC usage including parked drain", () => {
+  const basis = resolveKmPerPercentSocDetails({
+    trips: [
+      { ...baseTrip, id: "t2", distance_km: 25, soc_start: 70, soc_end: 55 },
+      { ...baseTrip, id: "t1", distance_km: 25, soc_start: 90, soc_end: 75 },
+    ],
+    liveSoc: 55,
+    batteryCapacityKwh: 50,
+    consumptionKwh100: null,
+  });
+  // 50 km, driving 30% + parked 5% = 35% -> 50 / 35 = 1.4286 km/% -> 35 kWh/100km -> 17.5 kWh / 50 km
+  const parked = resolveParkedWindowEnergy({
+    kmPerPercentBasis: basis,
+    rangeEstimateTrips: [],
+    batteryCapacityKwh: 50,
+  });
+  assert.equal(parked?.fromSocWindow, true);
+  assert.ok(parked != null && Math.abs(parked.consumptionKwh100 - 35) < 0.001);
+  assert.ok(parked != null && Math.abs(parked.energyKwh - 17.5) < 0.001);
 });
 
 test("selectTripsWithinDistanceWindow stops once the window is covered and includes a distance-less trip along the way", () => {

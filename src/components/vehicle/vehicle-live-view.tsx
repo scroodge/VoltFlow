@@ -564,10 +564,6 @@ function VehicleLiveContent({
             : ""
         }`
       : "—";
-  const parkedAvgConsumptionKwh100 = useMemo(
-    () => weightedAvgConsumptionKwh100(heroDriveMetrics.rangeEstimateTrips),
-    [heroDriveMetrics.rangeEstimateTrips],
-  );
   // Phase 4b (BACKLOG.md): approved *display-only* exemption from the range_est_km ban.
   // The car's raw promise is scaled by the trust factor learned from graded discharge
   // cycles; this value is shown as-is and must never flow into range-estimate.ts.
@@ -579,8 +575,6 @@ function VehicleLiveContent({
   const correctedCarPromiseKm = carPromiseEnabled
     ? correctCarPromise(rawCarPromiseKm, rangeTrust)
     : null;
-  const parkedRecentEnergyKwh =
-    parkedAvgConsumptionKwh100 != null ? parkedAvgConsumptionKwh100 / 2 : null;
   const [selectedTripId, setSelectedTripId] = useState<
     string | null | undefined
   >(initialTripId ?? undefined);
@@ -608,7 +602,6 @@ function VehicleLiveContent({
         hasMounted={hasMounted}
         distanceSinceChargeKm={heroDriveMetrics.distanceSinceChargeKm}
         kmPerPercentSoc={heroDriveMetrics.kmPerPercentSoc}
-        parkedRecentEnergyKwh={parkedRecentEnergyKwh}
         heroDriveMetrics={heroDriveMetrics}
         rangeEstimate={rangeEstimate}
         batteryCapacityKwh={batteryCapacityKwh}
@@ -783,7 +776,6 @@ function Hero({
   hasMounted,
   distanceSinceChargeKm,
   kmPerPercentSoc,
-  parkedRecentEnergyKwh,
   heroDriveMetrics,
   rangeEstimate,
   batteryCapacityKwh,
@@ -807,7 +799,6 @@ function Hero({
   hasMounted: boolean;
   distanceSinceChargeKm: number | null;
   kmPerPercentSoc: number | null;
-  parkedRecentEnergyKwh: number | null;
   heroDriveMetrics: ReturnType<typeof computeHeroDriveMetrics>;
   rangeEstimate: {
     estimatedRangeKm: number | null;
@@ -859,8 +850,9 @@ function Hero({
       }),
       recentEnergy: explainRecentEnergy({
         trips: tripWindow,
-        avgConsumptionKwh100:
-          parkedRecentEnergyKwh != null ? parkedRecentEnergyKwh * 2 : null,
+        parkedWindowEnergy: heroDriveMetrics.parkedWindowEnergy,
+        batteryCapacityKwh,
+        liveSoc: snapshot.telemetry.soc,
         sourceAt: snapshot.received_at,
       }),
     } satisfies Record<string, MetricExplanation>;
@@ -871,9 +863,9 @@ function Hero({
     reserveSocPercent,
     rangeEstimate,
     heroDriveMetrics.kmPerPercentSoc,
+    heroDriveMetrics.parkedWindowEnergy,
     dedupedTrips,
     lastSession,
-    parkedRecentEnergyKwh,
   ]);
   const [openMetric, setOpenMetric] = useState<string | null>(null);
   const activeExplanation = openMetric
@@ -1004,11 +996,15 @@ function Hero({
             if (isStale) {
               modeMetrics.push(...driveMetrics);
             } else if (vehicleMode === "parked") {
+              const parkedEnergy = heroDriveMetrics.parkedWindowEnergy;
               modeMetrics.push(...driveMetrics, {
                 key: "recentEnergy",
                 icon: Gauge,
                 label: t("vehicle.metrics.recentEnergy"),
-                value: `~${fmt(parkedRecentEnergyKwh, 1)} kWh`,
+                value:
+                  parkedEnergy != null
+                    ? `~${fmt(parkedEnergy.energyKwh, 1)} kWh`
+                    : "—",
                 supportingText: t("vehicle.metrics.recentEnergyContext"),
                 valueCentered: true,
                 explanation: explanations.recentEnergy,

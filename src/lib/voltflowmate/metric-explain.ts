@@ -14,16 +14,17 @@ import {
   estimateConsumptionKwh100Km,
   estimateRangeFromSoc,
   estimateVehicleRangeKm,
+  parkedOverheadConsumptionKwh100,
   resolveUsableBatteryKwh,
   type RangeEstimate,
 } from "./range-estimate.ts";
 import {
-  resolveKmPerPercentSoc,
-  selectTripsWithinDistanceWindow,
+  resolveKmPerPercentSocDetails,
+  resolveParkedWindowEnergy,
   sumDistanceSinceCharge,
-  tripDistanceKm,
+  type ParkedWindowEnergy,
 } from "./hero-drive-metrics.ts";
-import { tripCost, tripEnergyPerKm, tripNetConsumptionKwh100, tripTractionEnergyKwh, weightedAvgConsumptionKwh100 } from "./trip-metrics.ts";
+import { tripCost, tripEnergyPerKm, tripNetConsumptionKwh100, tripTractionEnergyKwh } from "./trip-metrics.ts";
 
 export type ExplainRowKind = "input" | "derived" | "result";
 export type ExplainRow = {
@@ -58,7 +59,8 @@ export function explainAiRange({ snapshot, recentTrips, batteryCapacityKwh, rese
   const soc = finite(snapshot.telemetry.soc);
   const soh = finite(snapshot.telemetry.soh_percent);
   const usableBattery = resolveUsableBatteryKwh(batteryCapacityKwh, soh);
-  const consumption = estimateConsumptionKwh100Km(snapshot, recentTrips);
+  const consumption = estimateConsumptionKwh100Km(snapshot, recentTrips, usableBattery);
+  const parkedOverhead = parkedOverheadConsumptionKwh100(recentTrips, usableBattery, soc);
   const calculated = estimateVehicleRangeKm(snapshot, recentTrips, { batteryCapacityKwh, reserveSocPercent });
   const result = estimate?.estimatedRangeKm ?? calculated.estimatedRangeKm;
   const reserve = Math.max(0, Math.min(100, finite(reserveSocPercent) ?? 0));
@@ -72,26 +74,11 @@ export function explainAiRange({ snapshot, recentTrips, batteryCapacityKwh, rese
       row("vehicle.explain.rows.usableBattery", usableBattery, "kWh", "derived"),
       row("vehicle.explain.rows.usableEnergy", usableBattery != null && soc != null ? usableBattery * Math.max(0, Math.min(100, soc) - reserve) / 100 : null, "kWh", "derived"),
       row("vehicle.explain.rows.environmentFactor", environmentConsumptionFactor(snapshot), "×", "derived", 2),
+      ...(parkedOverhead > 0 ? [row("vehicle.explain.rows.parkedConsumption", parkedOverhead, "kWh/100km", "derived")] : []),
       row("vehicle.explain.rows.consumption", consumption, "kWh/100km", "derived"),
       row("vehicle.explain.rows.result", result, "km", "result", 0),
     ],
   };
-}
-
-function windowTotals(trips: VoltflowMateTripRow[], liveSoc: number | null | undefined) {
-  const selected = selectTripsWithinDistanceWindow(trips);
-  let distance = 0;
-  let socDelta = 0;
-  let hasSoc = false;
-  selected.forEach((trip, index) => {
-    const d = tripDistanceKm(trip);
-    const start = finite(trip.soc_start);
-    const end = !trip.ended_at && index === 0 ? finite(liveSoc) ?? finite(trip.soc_end) : finite(trip.soc_end);
-    if (d != null && d >= 0 && start != null && end != null && start > end) {
-      distance += d; socDelta += start - end; hasSoc = true;
-    }
-  });
-  return { distance: distance || null, socDelta: hasSoc ? socDelta : null };
 }
 
 export function explainMathRange({ soc, kmPerPercentSoc, trips, batteryCapacityKwh, reserveSocPercent, sourceAt }: {
@@ -112,10 +99,33 @@ export function explainKmPerPercent({ trips, liveSoc, batteryCapacityKwh, consum
   trips: VoltflowMateTripRow[]; liveSoc: number | null | undefined;
   batteryCapacityKwh: number | null; consumptionKwh100: number | null | undefined; sourceAt?: string | null;
 }): MetricExplanation {
-  const result = resolveKmPerPercentSoc({ trips, liveSoc, batteryCapacityKwh, consumptionKwh100 });
-  const totals = windowTotals(trips, liveSoc);
-  return { metricKey: "kmPerPercent", titleKey: "vehicle.explain.metrics.kmPerPercent.title", formulaKey: "vehicle.explain.metrics.kmPerPercent.formula", sourceAt,
-    rows: [row("vehicle.explain.rows.tripWindowDistance", totals.distance, "km", "input"), row("vehicle.explain.rows.socDelta", totals.socDelta, "%", "input"), row("vehicle.explain.rows.batteryCapacity", finite(batteryCapacityKwh), "kWh", "input"), row("vehicle.explain.rows.consumption", finite(consumptionKwh100), "kWh/100km", "input"), row("vehicle.explain.rows.result", result, "km/%", "result") ] };
+  const basis = resolveKmPerPercentSocDetails({ trips, liveSoc, batteryCapacityKwh, consumptionKwh100 });
+  if (basis?.source === "consumption") {
+    return {
+      metricKey: "kmPerPercent",
+      titleKey: "vehicle.explain.metrics.kmPerPercent.title",
+      formulaKey: "vehicle.explain.metrics.kmPerPercent.fallbackFormula",
+      sourceAt,
+      rows: [
+        row("vehicle.explain.rows.batteryCapacity", basis.batteryCapacityKwh, "kWh", "input"),
+        row("vehicle.explain.rows.fallbackConsumption", basis.consumptionKwh100, "kWh/100km", "input"),
+        row("vehicle.explain.rows.result", basis.kmPerPercent, "km/%", "result"),
+      ],
+    };
+  }
+  return {
+    metricKey: "kmPerPercent",
+    titleKey: "vehicle.explain.metrics.kmPerPercent.title",
+    formulaKey: "vehicle.explain.metrics.kmPerPercent.formula",
+    sourceAt,
+    rows: [
+      row("vehicle.explain.rows.tripWindowDistance", basis?.distanceKm ?? null, "km", "input"),
+      row("vehicle.explain.rows.drivingSocDelta", basis?.drivingSocDelta ?? null, "%", "input"),
+      row("vehicle.explain.rows.parkedSocDelta", basis?.parkedSocDelta ?? null, "%", "input"),
+      row("vehicle.explain.rows.totalSocDelta", basis?.totalSocDelta ?? null, "%", "derived"),
+      row("vehicle.explain.rows.result", basis?.kmPerPercent ?? null, "km/%", "result"),
+    ],
+  };
 }
 
 export function explainDistanceSinceCharge({ trips, anchorStoppedAt, lastSession, sourceAt }: {
@@ -128,14 +138,40 @@ export function explainDistanceSinceCharge({ trips, anchorStoppedAt, lastSession
     rows: [row("vehicle.explain.rows.lastChargeEnded", Number.isFinite(anchorMs) ? anchorMs : null, "date", "input", 0, !lastSession ? "vehicle.explain.notes.noCharge" : undefined), row("vehicle.explain.rows.result", result, "km", "result") ] };
 }
 
-export function explainRecentEnergy({ trips, avgConsumptionKwh100, sourceAt }: {
-  trips: VoltflowMateTripRow[]; avgConsumptionKwh100?: number | null; sourceAt?: string | null;
+export function explainRecentEnergy({ trips, parkedWindowEnergy, batteryCapacityKwh, liveSoc, sourceAt }: {
+  trips: VoltflowMateTripRow[];
+  parkedWindowEnergy?: ParkedWindowEnergy | null;
+  batteryCapacityKwh?: number | null;
+  liveSoc?: number | null;
+  sourceAt?: string | null;
 }): MetricExplanation {
-  const consumption = avgConsumptionKwh100 ?? weightedAvgConsumptionKwh100(trips);
-  const distance = trips.reduce((sum, trip) => sum + Math.max(0, finite(trip.distance_km) ?? 0), 0);
-  const result = consumption != null ? consumption / 2 : null;
-  return { metricKey: "recentEnergy", titleKey: "vehicle.explain.metrics.recentEnergy.title", formulaKey: "vehicle.explain.metrics.recentEnergy.formula", sourceAt,
-    rows: [row("vehicle.explain.rows.tripWindowDistance", distance || null, "km", "input"), row("vehicle.explain.rows.consumption", consumption, "kWh/100km", "input"), row("vehicle.explain.rows.result", result, "kWh", "result") ] };
+  const resolved =
+    parkedWindowEnergy !== undefined
+      ? parkedWindowEnergy
+      : resolveParkedWindowEnergy({
+          kmPerPercentBasis: resolveKmPerPercentSocDetails({
+            trips,
+            liveSoc,
+            batteryCapacityKwh,
+            consumptionKwh100: null,
+          }),
+          rangeEstimateTrips: trips,
+          batteryCapacityKwh,
+        });
+  return {
+    metricKey: "recentEnergy",
+    titleKey: "vehicle.explain.metrics.recentEnergy.title",
+    formulaKey: "vehicle.explain.metrics.recentEnergy.formula",
+    sourceAt,
+    rows: [
+      row("vehicle.explain.rows.tripWindowDistance", resolved?.distanceKm ?? null, "km", "input"),
+      ...(resolved?.fromSocWindow
+        ? [row("vehicle.explain.rows.totalSocDelta", resolved.totalSocDelta, "%", "input")]
+        : []),
+      row("vehicle.explain.rows.consumption", resolved?.consumptionKwh100 ?? null, "kWh/100km", "derived"),
+      row("vehicle.explain.rows.result", resolved?.energyKwh ?? null, "kWh", "result"),
+    ],
+  };
 }
 
 type ChargeEstimateInputs = {

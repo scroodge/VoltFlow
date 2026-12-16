@@ -9,6 +9,16 @@ For unbuilt proposals see [BACKLOG.md](BACKLOG.md); for current behavior see the
 
 ---
 
+## 2026-12-16
+
+### Real SOC discharge accounting (driving + preheating/parked) across all range & consumption formulas
+
+- Added shared `measureSocDischargeWindow` (`src/lib/voltflowmate/soc-discharge-window.ts`, mirrored in `BYDMate-own/.../AiRangeEstimator.kt`) covering the rolling ~50 km trip window: counts both in-trip driving SOC drop (`soc_start − soc_end`) and inter-trip / post-trip parked & preheating SOC drain (`older.soc_end − newer.soc_start`, plus `latest.soc_end − liveSoc` when parked). Charging sessions produce a negative gap and automatically break the chain; gaps `> 10%` or spanning an intervening SOC-less drive (`byd_energydata` orphan) are skipped so missing driving telemetry never inflates parked overhead.
+- `resolveKmPerPercentSoc` / `Math Range` (`hero-drive-metrics.ts`) now divide window distance by total real SOC spent (`driving + preheat & parked`). The `km per 1%` explainer sheet (`metric-explain.ts`, `i18n.ts` en/be/ru) shows the exact breakdown (`Distance (~50 km)`, `Driving SOC`, `Preheating & parked`, `Total SOC used`, `Result`).
+- Parked `Consumption` (`recentEnergy`) now derives 50-km energy from actual SOC usage over the ~50 km window (`(C / kmPerPercent) × 50 / 100`), falling back to distance-weighted trip consumption when SOC/capacity is unavailable.
+- `AI Range` (`range-estimate.ts` and APK `AiRangeEstimator.kt`) now includes SOC-derived driving consumption in the blend, adds `parkedOverheadConsumptionKwh100` (`usableBatteryKwh × parkedSocDelta / distanceKm`) on top of the driving forecast, raises the upper forecast clamp from `42` to `60 kWh/100km` for winter short-trip + preheat conditions, and surfaces `Preheating & parked` in `explainAiRange` whenever non-zero.
+- Updated `docs/WEB_INTERFACE_FORMULAS.md`, web unit tests (`hero-drive-metrics.test.mjs`, `metric-explain.test.mjs`, `range-estimate.test.mjs`), and mirrored APK golden tests (`AiRangeEstimatorTest.kt`).
+
 ## 2026-11-25
 
 ### Dashboard UI simulator
