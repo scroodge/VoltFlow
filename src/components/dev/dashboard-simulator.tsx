@@ -126,6 +126,12 @@ function SimulatorCase({
     if (!session || input.sessionId !== session.id) {
       return { ok: false, error: String(t("charging.unavailable")) };
     }
+    if (input.applySchedule) {
+      return { ok: false, error: "no_schedule" };
+    }
+    if (input.pricePerKwh === undefined) {
+      return { ok: false, error: String(t("charging.tariff.invalidPrice")) };
+    }
 
     setSession({
       ...session,

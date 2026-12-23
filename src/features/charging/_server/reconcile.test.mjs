@@ -533,3 +533,56 @@ test("buildSilenceClosePatch preserves overridden energy", () => {
   assert.equal("estimated_cost" in patch, false);
   assert.equal(patch.current_percent, 64);
 });
+
+test("buildReconciledSessionPatch leaves a schedule-priced session unchanged when it matches", () => {
+  const scheduledSession = {
+    ...baseSession,
+    start_percent: 20,
+    current_percent: 60,
+    target_percent: 100,
+    battery_capacity_kwh: 50,
+    charger_power_kw: 5,
+    efficiency_percent: 100,
+    price_per_kwh: 0.2,
+    tariff_schedule: {
+      timezone: "Europe/Minsk",
+      basePricePerKwh: 0.2,
+      windows: [
+        { label: "Day", startMinute: 420, endMinute: 1380, pricePerKwh: 0.3 },
+        { label: "Night", startMinute: 1380, endMinute: 420, pricePerKwh: 0.1 },
+      ],
+    },
+    charged_energy_kwh: 20,
+    estimated_cost: 4,
+    status: "stopped",
+    started_at: "2026-11-01T18:00:00.000Z", // 21:00 local
+    stopped_at: "2026-11-01T22:00:00.000Z", // 01:00 local
+  };
+  const summary = summarizeSessionTelemetry(
+    [
+      {
+        device_time: "2026-11-01T22:00:00.000Z",
+        telemetry: { soc: 60, charge_power_kw: 5 },
+      },
+    ],
+    scheduledSession,
+  );
+  assert.equal(
+    buildReconciledSessionPatch({
+      session: scheduledSession,
+      summary,
+      liveSoc: null,
+      nowMs: Date.parse("2026-11-02T00:00:00.000Z"),
+    }),
+    null,
+  );
+  const corrected = buildReconciledSessionPatch({
+    session: { ...scheduledSession, estimated_cost: 7 },
+    summary,
+    liveSoc: null,
+    nowMs: Date.parse("2026-11-02T00:00:00.000Z"),
+  });
+  assert.ok(corrected);
+  assert.ok(Math.abs(corrected.estimated_cost - 4) < 1e-9);
+  assert.equal(corrected.price_per_kwh, 0.2);
+});

@@ -1,5 +1,11 @@
 import type { TranslationKey } from "@/lib/i18n";
-import type { ChargingSessionRow, ChargingTariffType, VoltflowMateLiveSnapshotRow, VoltflowMateTripRow } from "@/types/database";
+import type {
+  ChargingSessionRow,
+  ChargingTariffType,
+  TariffBreakdownItem,
+  VoltflowMateLiveSnapshotRow,
+  VoltflowMateTripRow,
+} from "@/types/database";
 import {
   activeChargingTimeLeftSeconds,
   cappedPositivePowerKw,
@@ -25,6 +31,7 @@ import {
   type ParkedWindowEnergy,
 } from "./hero-drive-metrics.ts";
 import { tripCost, tripEnergyPerKm, tripNetConsumptionKwh100, tripTractionEnergyKwh } from "./trip-metrics.ts";
+import { minuteToTimeInput } from "../../features/charging/_domain/tariff-schedule.ts";
 
 export type ExplainRowKind = "input" | "derived" | "result";
 export type ExplainRow = {
@@ -250,12 +257,27 @@ export function explainActiveChargeEnergy(input: ChargeEstimateInputs & { curren
     rows: [row("vehicle.explain.rows.batteryCapacity", finite(input.batteryCapacityKwh), "kWh", "input"), row("dashboard.explain.rows.startSoc", finite(input.fromPercent), "%", "input"), row("vehicle.explain.rows.soc", current, "%", "input"), row("dashboard.explain.rows.efficiency", finite(input.efficiencyPercent), "%", "input"), row("vehicle.explain.rows.result", result, "kWh", "result", 2)], };
 }
 
-export function explainActiveChargeCost(input: ChargeEstimateInputs & { pricePerKwh: number | null | undefined; currencyUnit?: string; sourceAt?: string | null }): MetricExplanation {
+export function explainActiveChargeCost(input: ChargeEstimateInputs & { pricePerKwh: number | null | undefined; tariffBreakdown?: TariffBreakdownItem[] | null; currencyUnit?: string; sourceAt?: string | null }): MetricExplanation {
   const energy = chargeGridEnergy(input);
   const price = finite(input.pricePerKwh);
   const result = energy != null && price != null && price >= 0 ? costFromGridEnergy(energy, price) : null;
+  const currencyUnit = input.currencyUnit ?? "";
+  const breakdownRows: ExplainRow[] = (input.tariffBreakdown ?? []).map((item) => {
+    const isBase = item.kind === "base";
+    const timeRange = `${minuteToTimeInput(item.startMinute ?? 0)}–${minuteToTimeInput(item.endMinute ?? 0)}`;
+    const label = isBase ? "" : (item.label?.trim() || timeRange);
+    const amount = `${item.energyKwh.toFixed(2)} kWh · ${item.cost.toFixed(2)}${currencyUnit ? ` ${currencyUnit}` : ""}`;
+    return {
+      labelKey: isBase ? "dashboard.explain.rows.tariffBase" : "dashboard.explain.rows.tariffWindow",
+      value: item.cost,
+      unit: currencyUnit,
+      kind: "derived",
+      digits: 2,
+      displayValue: isBase ? amount : `${label} · ${amount}`,
+    };
+  });
   return { metricKey: "activeChargeCost", titleKey: "dashboard.explain.metrics.activeChargeCost.title", formulaKey: "dashboard.explain.metrics.activeChargeCost.formula", sourceAt: input.sourceAt,
-    rows: [row("dashboard.explain.rows.gridEnergy", energy, "kWh", "derived"), row("dashboard.explain.rows.pricePerKwh", price, `${input.currencyUnit ?? ""}/kWh`, "input", 2), row("vehicle.explain.rows.result", result, input.currencyUnit ?? "", "result", 2)], };
+    rows: [row("dashboard.explain.rows.gridEnergy", energy, "kWh", "derived"), row("dashboard.explain.rows.pricePerKwh", price, `${currencyUnit}/kWh`, "input", 2), ...breakdownRows, row("vehicle.explain.rows.result", result, currencyUnit, "result", 2)], };
 }
 
 function tripEnergyRows(trip: VoltflowMateTripRow) {

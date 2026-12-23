@@ -54,6 +54,9 @@ function recoveryInsertClient({ closed = [tail] } = {}) {
       if (table === "profiles") {
         return query({ data: { default_price_per_kwh: 0.5 }, error: null });
       }
+      if (table === "user_tariff_time_windows") {
+        return query({ data: [], error: null });
+      }
       if (table !== "charging_sessions") throw new Error(`unexpected table ${table}`);
       chargingReads += 1;
       if (chargingReads === 1) return query({ data: null, error: null });

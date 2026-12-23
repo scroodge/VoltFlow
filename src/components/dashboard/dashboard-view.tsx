@@ -83,6 +83,7 @@ import { useTranslation } from "@/hooks/use-translation";
 import { useLongPress } from "@/hooks/use-long-press";
 import {
   availableBatteryKwh,
+  capChargeIntervalEndMs,
   chargingSecondsToFull,
   activeChargingTimeLeftSeconds,
   costFromGridEnergy,
@@ -94,6 +95,7 @@ import {
   resolveChargingEtaPowerKw,
   snapshotChargePowerKw,
   snapshotMeasuredChargePowerKw,
+  splitChargingCostBySchedule,
   type QuickSessionField,
   type QuickSessionFieldErrors,
   validateQuickSessionInput,
@@ -107,6 +109,7 @@ import { resolveTariffLocationMatch } from "@/lib/charging-gps-location";
 import {
   chargingParamsFromSession,
   deriveChargingSessionLiveBundle,
+  deriveSessionProgressFromSoc,
   filterLiveSnapshotsForVehicle,
 } from "@/features/charging/domain";
 import {
@@ -126,7 +129,11 @@ import {
   type TranslationKey,
 } from "@/lib/i18n";
 import { parseDecimalInput } from "@/lib/number-input";
-import { PROVIDER_LABELS, resolveTariffPrice } from "@/lib/charging-tariffs";
+import {
+  PROVIDER_LABELS,
+  resolveTariffPrice,
+  resolveTariffTypeByPower,
+} from "@/lib/charging-tariffs";
 import {
   ensureNotificationsPermission,
   ensurePushSubscription,
@@ -983,6 +990,7 @@ export function DashboardView({
   const [targetPct, setTargetPct] = useState("100");
   const [chargerKw, setChargerKw] = useState("");
   const [price, setPrice] = useState(String(defaultPrice));
+  const [priceTouched, setPriceTouched] = useState(false);
   const [manualProviderType, setManualProviderType] =
     useState<ChargingProviderType>("custom");
   const [manualUserProviderId, setManualUserProviderId] = useState<
@@ -1327,11 +1335,53 @@ export function DashboardView({
             activeSession.efficiency_percent,
           )
         : null;
-    const costToFull =
-      totalGridEnergyToFullKwh != null &&
-      (effectivePricePerKwh > 0 || activeSession.tariff_manual)
-        ? costFromGridEnergy(totalGridEnergyToFullKwh, effectivePricePerKwh)
-        : null;
+    const hasPricing =
+      activeSession.tariff_schedule != null ||
+      effectivePricePerKwh > 0 ||
+      activeSession.tariff_manual;
+    let costToFull: number | null = null;
+    let appliedPrice = effectivePricePerKwh;
+    let costBreakdown:
+      | ReturnType<typeof deriveSessionProgressFromSoc>["tariffBreakdown"]
+      | undefined;
+    if (hasPricing && totalGridEnergyToFullKwh != null) {
+      if (activeSession.tariff_schedule && activeSession.started_at) {
+        const params = chargingParamsFromSession(activeSession);
+        const startedAtMs = Date.parse(activeSession.started_at);
+        const remainingSeconds =
+          remainingGridEnergyKwh != null &&
+          dashboardEtaPowerKw != null &&
+          dashboardEtaPowerKw > 0
+            ? (remainingGridEnergyKwh / dashboardEtaPowerKw) * 3600
+            : null;
+        const projectedEndMs =
+          remainingSeconds != null && remainingSeconds > 0
+            ? nowMs + remainingSeconds * 1000
+            : capChargeIntervalEndMs({
+                startedAtMs,
+                intervalEndMs: nowMs,
+                startPercent: activeSession.start_percent,
+                targetPercent: 100,
+                chargerPowerKw: params.chargerPowerKw,
+                batteryCapacityKwh: capacityKwh,
+                achievedPercent: liveActive.currentPercent,
+              });
+        const split = splitChargingCostBySchedule({
+          schedule: activeSession.tariff_schedule,
+          startedAtMs,
+          endedAtMs: Math.max(startedAtMs, projectedEndMs),
+          energyKwh: totalGridEnergyToFullKwh,
+        });
+        costToFull = split.totalCost;
+        costBreakdown = split.items;
+        appliedPrice = split.weightedPricePerKwh;
+      } else {
+        costToFull = costFromGridEnergy(
+          totalGridEnergyToFullKwh,
+          effectivePricePerKwh,
+        );
+      }
+    }
     const availableKwh = availableBatteryKwh(capacityKwh, currentSoc);
     const packValue =
       capacityKwh > 0 && availableKwh != null
@@ -1353,9 +1403,10 @@ export function DashboardView({
       timeLeftSeconds,
       timePowerKw: remainingGridEnergyKwh != null ? dashboardEtaPowerKw : null,
       costToFull,
+      costBreakdown,
       packValue,
       currentSoc,
-      effectivePricePerKwh,
+      effectivePricePerKwh: appliedPrice,
     };
   }, [
     activeSession,
@@ -1364,6 +1415,7 @@ export function DashboardView({
     dashboardEtaPowerKw,
     liveActive,
     locale,
+    nowMs,
   ]);
 
   const parkEstimate = useMemo(() => {
@@ -1506,6 +1558,7 @@ export function DashboardView({
           pricePerKwh: activeChargingStats.costToFull != null
             ? activeChargingStats.effectivePricePerKwh
             : null,
+          tariffBreakdown: activeChargingStats.costBreakdown ?? null,
           currencyUnit: currencySymbols[currency],
         }),
         activeChargingStats.costToFull != null
@@ -1646,6 +1699,7 @@ export function DashboardView({
         providerType: manualProviderType,
         userProviderId: manualUserProviderId ?? undefined,
         chargerPowerKw: validation.value.chargerPowerKw,
+        priceManuallyEdited: priceTouched,
       });
       if (!res.ok) {
         toast.error(t(quickSessionServerErrorKey(res.error)) as string);
@@ -1665,12 +1719,47 @@ export function DashboardView({
     }
   };
 
+  const manualSelectionPrice = (
+    providerType: ChargingProviderType,
+    userProviderId: string | null,
+    tariffTypeOrAuto: "auto" | ChargingTariffType,
+    powerKwOverride?: number | null,
+  ) => {
+    const parsedPower =
+      powerKwOverride != null
+        ? powerKwOverride
+        : parseDecimalInput(chargerKw);
+    const powerKw =
+      Number.isFinite(parsedPower) && parsedPower > 0
+        ? parsedPower
+        : (selectedCar?.default_charger_power_kw ?? 0);
+    const tariffType =
+      tariffTypeOrAuto === "auto"
+        ? resolveTariffTypeByPower(powerKw)
+        : tariffTypeOrAuto;
+    return resolveTariffPrice(
+      tariffType,
+      {
+        default_price_per_kwh: defaultPrice,
+        home_price_per_kwh: homePricePerKwh,
+        commercial_ac_price_per_kwh: commercialAcPricePerKwh,
+        fast_dc_price_per_kwh: fastDcPricePerKwh,
+      },
+      providerType,
+      userProviderId,
+      userProviderMap,
+    );
+  };
+
   const openQuickSession = () => {
     if (!canStartSession) return;
     if (liveStartPct !== null) setStartPct(liveStartPct);
-    setPrice(String(defaultPrice));
+    const initialPrice = manualSelectionPrice("custom", null, "auto");
+    setPrice(String(Number.isFinite(initialPrice) ? initialPrice : defaultPrice));
+    setPriceTouched(false);
     setManualTariffType("auto");
     setManualProviderType("custom");
+    setManualUserProviderId(null);
     setCheckoutErrors({});
     setDialogOpen(true);
   };
@@ -2289,6 +2378,18 @@ export function DashboardView({
                 onChange={(e) => {
                   setChargerKw(e.target.value);
                   clearCheckoutError("chargerKw");
+                  if (!priceTouched) {
+                    const parsedPower = parseDecimalInput(e.target.value);
+                    const nextPrice = manualSelectionPrice(
+                      manualProviderType,
+                      manualUserProviderId,
+                      manualTariffType,
+                      Number.isFinite(parsedPower) && parsedPower > 0
+                        ? parsedPower
+                        : null,
+                    );
+                    if (Number.isFinite(nextPrice)) setPrice(String(nextPrice));
+                  }
                 }}
                 aria-invalid={checkoutErrors.chargerKw || undefined}
                 aria-describedby={
@@ -2316,6 +2417,14 @@ export function DashboardView({
                   const parsed = parseProviderSelectValue(value);
                   setManualProviderType(parsed.providerType);
                   setManualUserProviderId(parsed.userProviderId);
+                  if (!priceTouched) {
+                    const nextPrice = manualSelectionPrice(
+                      parsed.providerType,
+                      parsed.userProviderId,
+                      manualTariffType,
+                    );
+                    if (Number.isFinite(nextPrice)) setPrice(String(nextPrice));
+                  }
                 }}
                 items={allProviderOptions.map((item) => ({
                   value: item.value,
@@ -2343,9 +2452,18 @@ export function DashboardView({
               </Label>
               <Select
                 value={manualTariffType}
-                onValueChange={(value) =>
-                  setManualTariffType(value as "auto" | ChargingTariffType)
-                }
+                onValueChange={(value) => {
+                  const nextTariffType = value as "auto" | ChargingTariffType;
+                  setManualTariffType(nextTariffType);
+                  if (!priceTouched) {
+                    const nextPrice = manualSelectionPrice(
+                      manualProviderType,
+                      manualUserProviderId,
+                      nextTariffType,
+                    );
+                    if (Number.isFinite(nextPrice)) setPrice(String(nextPrice));
+                  }
+                }}
                 items={[
                   { value: "auto", label: t("dashboard.manualTariffAuto") },
                   { value: "home", label: t("dashboard.manualTariffHome") },
@@ -2405,6 +2523,7 @@ export function DashboardView({
                 value={price}
                 onChange={(e) => {
                   setPrice(e.target.value);
+                  setPriceTouched(true);
                   clearCheckoutError("price");
                 }}
                 aria-invalid={checkoutErrors.price || undefined}

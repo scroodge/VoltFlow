@@ -17,6 +17,7 @@ export type ProfilePatch = Partial<
     | "home_price_per_kwh"
     | "commercial_ac_price_per_kwh"
     | "fast_dc_price_per_kwh"
+    | "timezone"
     | "notify_channel"
     | "live_status_mode"
     | "aux_battery_alerts_enabled"

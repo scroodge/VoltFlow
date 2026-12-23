@@ -143,8 +143,10 @@ import {
   ChargingPowerTemperatureChart,
 } from "@/features/charging/ui";
 import {
+  capChargeIntervalEndMs,
   chargingParamsFromSession,
   deriveSessionProgressFromSoc,
+  energyFromGridKwh,
   energyNeededKwh,
   gridSidePowerForEta,
   measuredChargeCurrentA,
@@ -153,6 +155,7 @@ import {
   secondsUntilTargetSoc,
   snapshotChargePowerKw,
   snapshotMeasuredChargePowerKw,
+  splitChargingCostBySchedule,
 } from "@/features/charging/domain";
 
 const TripDetailPanel = dynamic(
@@ -1154,10 +1157,9 @@ function ChargingModeCard({
       sessionChargerPowerKw: params.chargerPowerKw,
     });
     const clampedSoc = Math.min(liveSoc, params.targetPercent);
-    const deliveredKwh = deriveSessionProgressFromSoc(
-      params,
-      clampedSoc,
-    ).chargedEnergyKwh;
+    const deliveredKwh = deriveSessionProgressFromSoc(params, clampedSoc, {
+      endedAtMs: nowMs,
+    }).chargedEnergyKwh;
     const batteryGainKwh = energyNeededKwh(
       params.batteryCapacityKwh,
       params.startPercent,
@@ -1178,10 +1180,6 @@ function ChargingModeCard({
         session.tariff_type === "fast_dc" ||
         snapshot.telemetry.charge_type?.toUpperCase() === "DC",
     });
-    const fullCost = deriveSessionProgressFromSoc(
-      params,
-      params.targetPercent,
-    ).estimatedCost;
     // The resolver's value is grid-side, except a measured pack V × I reading, which is
     // battery-side. Convert that one, or the `× efficiency` below applies the loss twice
     // and the time left comes out ≈ 2 % (AC) / ≈ 11 % (DC) too long.
@@ -1199,6 +1197,42 @@ function ChargingModeCard({
         : params,
       clampedSoc,
     );
+    const startedAtMs = session.started_at
+      ? Date.parse(session.started_at)
+      : nowMs;
+    const fullCost = (() => {
+      if (params.tariffSchedule && Number.isFinite(startedAtMs)) {
+        const endMs =
+          secsLeft != null && secsLeft > 0
+            ? nowMs + secsLeft * 1000
+            : capChargeIntervalEndMs({
+                startedAtMs,
+                intervalEndMs: nowMs,
+                startPercent: params.startPercent,
+                targetPercent: params.targetPercent,
+                chargerPowerKw: params.chargerPowerKw,
+                batteryCapacityKwh: params.batteryCapacityKwh,
+                achievedPercent: clampedSoc,
+              });
+        return splitChargingCostBySchedule({
+          schedule: params.tariffSchedule,
+          startedAtMs,
+          endedAtMs: Math.max(startedAtMs, endMs),
+          energyKwh: energyFromGridKwh(
+            energyNeededKwh(
+              params.batteryCapacityKwh,
+              params.startPercent,
+              params.targetPercent,
+            ),
+            params.efficiencyPercent,
+          ),
+        }).totalCost;
+      }
+      return deriveSessionProgressFromSoc(
+        params,
+        params.targetPercent,
+      ).estimatedCost;
+    })();
     return {
       timeLeftLabel:
         secsLeft != null && secsLeft > 0

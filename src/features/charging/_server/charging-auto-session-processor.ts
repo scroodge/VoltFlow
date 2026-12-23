@@ -34,7 +34,7 @@ export type SessionInsert = Pick<ChargingSessionRow,
   "id" | "user_id" | "car_id" | "start_percent" | "current_percent" | "target_percent" |
   "battery_capacity_kwh" | "charger_power_kw" | "efficiency_percent" | "tariff_type" |
   "provider_type" | "user_provider_id" | "tariff_manual" | "price_per_kwh" |
-  "charged_energy_kwh" | "estimated_cost" | "status" | "started_at">;
+  "tariff_schedule" | "charged_energy_kwh" | "estimated_cost" | "status" | "started_at">;
 export type SessionOperation =
   | { kind: "start"; row: SessionInsert }
   | { kind: "stop"; id: string; patch: Partial<ChargingSessionRow> };
@@ -105,14 +105,23 @@ export async function planChargingBatch(snapshot: ChargingProcessingSnapshot, no
     if (typeof sample.location?.lat === "number" && typeof sample.location?.lon === "number") lastLocation = sample.location;
 
     const stop = (session: ChargingSessionRow | SessionInsert) => {
+      const startedAtMs = Date.parse(session.started_at ?? sample.device_time);
+      const stopMs = Math.max(startedAtMs, measuredMs);
       const progress = deriveSessionProgressFromSoc({
         startPercent: session.start_percent, targetPercent: session.target_percent,
         batteryCapacityKwh: car.battery_capacity_kwh, chargerPowerKw: session.charger_power_kw,
         efficiencyPercent: session.efficiency_percent, pricePerKwh: session.price_per_kwh,
-      }, soc!);
+        tariffSchedule: "tariff_schedule" in session ? session.tariff_schedule ?? null : null,
+        startedAtMs,
+      }, soc!, { endedAtMs: stopMs });
+      const schedule = "tariff_schedule" in session ? session.tariff_schedule ?? null : null;
       operations.push({ kind: "stop", id: session.id, patch: {
-        status: "stopped", stopped_at: new Date(Math.max(Date.parse(session.started_at ?? sample.device_time), measuredMs)).toISOString(),
-        current_percent: progress.currentPercent, charged_energy_kwh: progress.chargedEnergyKwh, estimated_cost: progress.estimatedCost,
+        status: "stopped", stopped_at: new Date(stopMs).toISOString(),
+        current_percent: progress.currentPercent, charged_energy_kwh: progress.chargedEnergyKwh,
+        estimated_cost: progress.estimatedCost,
+        ...(schedule
+          ? { price_per_kwh: progress.weightedPricePerKwh ?? session.price_per_kwh }
+          : {}),
       } });
       closedIds.push(session.id);
       sessions = sessions.filter((row) => row.id !== session.id);

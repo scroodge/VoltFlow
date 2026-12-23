@@ -7,6 +7,7 @@ import { toast } from "sonner";
 import { currencyTextWithIcon } from "@/components/currency-amount";
 import { ProviderTariffsSection } from "@/components/settings/provider-tariffs-section";
 import { TariffLocationsSection } from "@/components/settings/tariff-locations-section";
+import { TariffTimeWindowsSection } from "@/components/settings/tariff-time-windows-section";
 import { Button } from "@/components/ui/button";
 import { Card, CardHeader, CardTitle, CardContent } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
@@ -291,6 +292,7 @@ export function EconomicsSettings() {
         </form>
 
         <ProviderTariffsSection />
+        <TariffTimeWindowsSection />
         <TariffLocationsSection />
       </CardContent>
     </Card>

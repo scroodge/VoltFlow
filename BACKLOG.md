@@ -117,6 +117,11 @@ it.
 
 ### 3. Time-of-day tariffs, price locked at session start
 
+> Superseded for boundary-crossing sessions by "Dual-tariff charging cost with
+> configurable time windows" (CHANGELOG 2026-12-23): choose the schedule in Settings and
+> split/sum the cost across the boundary instead of locking one price for the whole
+> session. Kept here as history.
+
 The model has no time windows today: `user_providers` stores one price per type
 (`home / commercial_ac / fast_dc`), and `resolveSessionTariff` ignores the time of day.
 

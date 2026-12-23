@@ -1,5 +1,6 @@
 import type { ChargingSessionRow } from "../../../types/database.ts";
 import { deriveSessionProgressFromSoc } from "../_domain/charging-math.ts";
+import { tariffSchedulesEqual } from "../_domain/tariff-schedule.ts";
 import {
   AUTO_CHARGING_DRIVE_STOP_SPEED_KMH,
   chargeGunStateIndicatesCharging,
@@ -25,10 +26,20 @@ export function chargingContinuationBounds(first: ChargingSessionRow, next: Char
       first.user_id !== next.user_id || first.car_id !== next.car_id ||
       first.battery_capacity_kwh !== next.battery_capacity_kwh ||
       first.efficiency_percent !== next.efficiency_percent ||
-      first.price_per_kwh !== next.price_per_kwh ||
       first.target_percent !== next.target_percent ||
       first.tariff_type !== next.tariff_type || first.provider_type !== next.provider_type ||
       first.user_provider_id !== next.user_provider_id) return null;
+
+  // With schedule snapshots the stored price is a per-session weighted average (it
+  // varies by interval), so compare the schedule identity instead; flat sessions keep
+  // comparing their scalar price.
+  const firstSchedule = first.tariff_schedule ?? null;
+  const nextSchedule = next.tariff_schedule ?? null;
+  if (firstSchedule || nextSchedule) {
+    if (!tariffSchedulesEqual(firstSchedule, nextSchedule)) return null;
+  } else if (first.price_per_kwh !== next.price_per_kwh) {
+    return null;
+  }
 
   const firstStopMs = recoveredSessionStopMs(first);
   const nextStartMs = Date.parse(next.started_at ?? "");
@@ -95,16 +106,24 @@ export function planChargingContinuation(
 
   // SOC is stable during the evidenced pauses, so end minus start counts the
   // measured gains once, including a short powered run between the stored rows.
+  const stoppedAt = end.device_time;
+  const startedAtMs = first.started_at ? Date.parse(first.started_at) : null;
+  const stoppedAtMs = Date.parse(stoppedAt);
+  const tariffSchedule = first.tariff_schedule ?? next.tariff_schedule ?? null;
   const progress = deriveSessionProgressFromSoc({
     startPercent: first.start_percent, targetPercent: first.target_percent,
     batteryCapacityKwh: first.battery_capacity_kwh, chargerPowerKw: first.charger_power_kw,
     efficiencyPercent: first.efficiency_percent, pricePerKwh: first.price_per_kwh,
-  }, endSoc);
-  const stoppedAt = end.device_time;
+    tariffSchedule,
+    startedAtMs,
+  }, endSoc, { endedAtMs: stoppedAtMs });
   return {
     current_percent: progress.currentPercent,
     charged_energy_kwh: progress.chargedEnergyKwh,
     estimated_cost: progress.estimatedCost,
+    ...(tariffSchedule
+      ? { price_per_kwh: progress.weightedPricePerKwh }
+      : {}),
     stopped_at: stoppedAt,
     status: endSoc === first.target_percent ? "completed" : "stopped",
     recovery_key: `${first.started_at}:${stoppedAt}`,

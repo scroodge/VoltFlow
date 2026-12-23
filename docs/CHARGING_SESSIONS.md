@@ -116,6 +116,32 @@ Battery capacity is stored per car. Efficiency is stored per tariff: a typical v
 about 98% for AC and 90% for fast DC. The BMS energy counter is diagnostic only and must
 not calculate cost or the primary charging-power display.
 
+### Tariff by time windows
+
+Users can configure local time windows with their own price in Settings →
+`user_tariff_time_windows` (Postgres, RLS `auth.uid() = user_id`), keyed by price source
+(`user_provider_id`, or null for the profile custom defaults) and tariff type. Windows are
+`[start_minute, end_minute)` in `profiles.timezone`; `start > end` wraps past midnight,
+gaps use the source base price, and windows for one source + tariff type may not overlap.
+
+When a session starts, the resolved windows are snapshotted into
+`charging_sessions.tariff_schedule` (`{timezone, basePricePerKwh, windows}`), so later
+settings edits never rewrite closed history. Manual price entry, location
+`price_per_kwh_override`, manual receipts, and provider corrections bypass splitting.
+A user can explicitly reprice an existing session from the current windows in the
+session tariff correction form (**Apply time-of-day tariff**), which replaces that
+session's snapshot and recomputes its weighted price and cost.
+
+For a scheduled session, cost is allocated time-proportionally over the actual charge
+interval `[started_at, effective end]`: `energy_i = charged_energy_kwh × seconds_i /
+totalSeconds`, cost = Σ `energy_i × price_i`. The effective end is the stop time capped at
+the moment the target SOC was reached (or, for an open row, `min(now, derived
+completion)`), so an idle tail after completion is not priced in a later window. The
+stored `price_per_kwh` becomes the weighted average (`total cost / charged_energy_kwh`) so
+history totals and corrections stay scalar; the pure implementation is
+`src/features/charging/_domain/tariff-schedule.ts` and the snapshot/table migration is
+`20261223120000_user_tariff_time_windows.sql`.
+
 ## Reconciliation
 
 Reconciliation repairs recent completed sessions when timestamps are invalid, stored
@@ -246,8 +272,11 @@ After a live close or a late recovery creates a closed row, ingest checks its ad
 sessions for the same car. A recovered session's original stop is available in its
 `recovery_key`. A continuation requires power to resume within five minutes, a measured
 zero-power pause, continuous parked telemetry with the gun connected while power is off,
-and SOC that rises only with measured charging power. The tariff and efficiency must match.
-An open row, a manual entry, an edited tariff, or provider-corrected energy is ineligible.
+and SOC that rises only with measured charging power. The tariff and efficiency must match
+— when either row carries a tariff schedule snapshot, schedule identity (timezone, base
+price, windows) is compared instead of the per-session weighted-average price, and the
+merged interval is re-split over its full bounds. An open row, a manual entry, an edited
+tariff, or provider-corrected energy is ineligible.
 
 The merge preserves the first row's ID, uses the final powered measurement to set the
 end and SOC, and retires the continuation row in the same transaction. It checks that

@@ -12,12 +12,31 @@ export type StopSessionProgress = {
   currentPercent: number;
   chargedEnergyKwh: number;
   estimatedCost: number;
+  /** Weighted-average price actually applied by the schedule split. */
+  weightedPricePerKwh: number;
   source: StopSessionProgressSource;
 };
 
 function socFromTelemetryJson(telemetry: { soc?: unknown } | null | undefined) {
   const soc = finiteTelemetryNumber(telemetry?.soc);
   return soc != null && soc >= 0 && soc <= 100 ? soc : null;
+}
+
+function withSource(
+  progress: {
+    currentPercent: number;
+    chargedEnergyKwh: number;
+    estimatedCost: number;
+    weightedPricePerKwh?: number;
+  },
+  source: StopSessionProgressSource,
+  fallbackPrice: number,
+): StopSessionProgress {
+  return {
+    ...progress,
+    weightedPricePerKwh: progress.weightedPricePerKwh ?? fallbackPrice,
+    source,
+  };
 }
 
 export async function resolveStopProgressForSession(
@@ -39,7 +58,7 @@ export async function resolveStopProgressForSession(
 
   const vehicleId = (car?.vehicle_alias as string | null | undefined)?.trim();
   if (!vehicleId) {
-    return { ...mathState, source: "math" };
+    return withSource(mathState, "math", params.pricePerKwh);
   }
 
   const { data: live } = await supabase
@@ -53,7 +72,11 @@ export async function resolveStopProgressForSession(
   if (liveRow && isFreshLiveSnapshot(liveRow, nowMs)) {
     const liveSoc = snapshotSoc(liveRow);
     if (liveSoc != null) {
-      return { ...deriveSessionProgressFromSoc(params, liveSoc), source: "live" };
+      return withSource(
+        deriveSessionProgressFromSoc(params, liveSoc, { endedAtMs: nowMs }),
+        "live",
+        params.pricePerKwh,
+      );
     }
   }
 
@@ -72,14 +95,13 @@ export async function resolveStopProgressForSession(
       sample?.telemetry as { soc?: unknown } | null | undefined,
     );
     if (telemetrySoc != null) {
-      return { ...deriveSessionProgressFromSoc(params, telemetrySoc), source: "telemetry" };
+      return withSource(
+        deriveSessionProgressFromSoc(params, telemetrySoc, { endedAtMs: nowMs }),
+        "telemetry",
+        params.pricePerKwh,
+      );
     }
   }
 
-  return {
-    currentPercent: mathState.currentPercent,
-    chargedEnergyKwh: mathState.chargedEnergyKwh,
-    estimatedCost: mathState.estimatedCost,
-    source: "math",
-  };
+  return withSource(mathState, "math", params.pricePerKwh);
 }

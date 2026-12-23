@@ -9,6 +9,20 @@ For unbuilt proposals see [BACKLOG.md](BACKLOG.md); for current behavior see the
 
 ---
 
+## 2026-12-23
+
+### Dual-tariff charging cost with configurable time windows
+
+- Added user-owned `user_tariff_time_windows` (Postgres, RLS `auth.uid() = user_id`) keyed by price source (`user_provider_id`, or null for profile custom defaults) and tariff type, with local `[start_minute, end_minute)` windows in `profiles.timezone` (`start > end` wraps midnight, gaps use the base price, overlaps rejected). Migration `20261223120000_user_tariff_time_windows.sql` is idempotent and also adds `profiles.timezone` (formalizing the existing production column) and `charging_sessions.tariff_schedule`; **applied to prod on 2026-12-23** via `scripts/prod-migrate.sh` (dry run first).
+- Session tariff correction (`charging-session-tariff-form.tsx`) can explicitly apply the selected source's current time windows to an existing session (action `updateChargingSessionTariff({ applySchedule: true })`), recomputing its weighted average price and cost over the stored interval.
+- Added Settings → Economics "Tariff by time" editor (`tariff-time-windows-section.tsx`, `use-tariff-time-windows-query.ts`): per provider/custom source and tariff type, add/remove labelled windows, Day/Night preset, overlap/price validation, browser-detected timezone saved with the windows, RU/EN/BE copy.
+- Session start (`startChargingSession`, auto sessions, GPS tariff sync, recovery insert) snapshots the resolved schedule into `charging_sessions.tariff_schedule`. The manual start dialog now tracks whether the price was typed: choosing a provider/tariff type previews its base price so its schedule applies, while a typed price remains a manual override. Manual prices, location `price_per_kwh_override`, manual receipts, and provider corrections bypass splitting.
+- Cost is split time-proportionally over the session's charged interval (`src/features/charging/_domain/tariff-schedule.ts`, `scheduleAwareCost` in `charging-math.ts`), capping a completed session at the derived target-reached time and an open one at `min(now, derived completion)`; uncovered time uses the base price. Stored `price_per_kwh` becomes the weighted average on stop/complete/reconcile/continue so history totals and formula invariants stay scalar.
+- Wired schedule-aware pricing through live sync, stop finalize, auto-session processor, reconciliation, recovery and continuation (continuations compare schedule identity via `tariffSchedulesEqual`, then re-split the merged interval; `bydmate_merge_charging_continuation` persists the merged weighted price/schedule). Dashboard active «Price to 100%», charging session tiles, vehicle live summary and the cost explainer (per-window energy/cost rows) use the schedule; session SELECT lists include `tariff_schedule`.
+- Added `tariff-schedule.test.mjs`, `charging-tariffs` schedule/override tests and scheduled continuation test. Updated `docs/CHARGING_SESSIONS.md` and `docs/DATABASE_SCHEMA.md`.
+
+---
+
 ## 2026-12-16
 
 ### Real SOC discharge accounting (driving + preheating/parked) across all range & consumption formulas

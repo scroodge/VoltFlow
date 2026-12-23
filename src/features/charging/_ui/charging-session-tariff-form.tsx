@@ -14,6 +14,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import { useTariffTimeWindowsQuery } from "@/hooks/use-tariff-time-windows-query";
 import { useTranslation } from "@/hooks/use-translation";
 import { useUserProviderMap, useUserProvidersQuery } from "@/hooks/use-user-providers-query";
 import { resolveProviderTariff } from "@/lib/charging-tariffs";
@@ -49,6 +50,7 @@ export function ChargingSessionTariffForm({
   const currency = useAppPreferences((s) => s.currency);
   const defaultPrice = useAppPreferences((s) => s.defaultPricePerKwh);
   const { data: userProviders } = useUserProvidersQuery();
+  const { data: tariffWindows = [] } = useTariffTimeWindowsQuery();
   const userProviderMap = useUserProviderMap();
   const savedProvider = providerValue(session.provider_type, session.user_provider_id);
   const [provider, setProvider] = useState(savedProvider);
@@ -59,6 +61,21 @@ export function ChargingSessionTariffForm({
       : previewSave ? "" : String(defaultPrice),
   );
   const [saving, setSaving] = useState(false);
+  const [applyingSchedule, setApplyingSchedule] = useState(false);
+  const busy = saving || applyingSchedule;
+  const scheduleOwnerId =
+    provider === "custom"
+      ? null
+      : provider.startsWith("up_")
+        ? provider.slice(3)
+        : undefined;
+  const hasTimeWindows =
+    scheduleOwnerId !== undefined &&
+    tariffWindows.some(
+      (row) =>
+        (row.user_provider_id ?? null) === scheduleOwnerId &&
+        row.tariff_type === tariffType,
+    );
 
   const providers = useMemo(() => {
     const options = [
@@ -87,6 +104,43 @@ export function ChargingSessionTariffForm({
       setPriceDraft(String(resolveProviderTariff("user_provider", id, userProviderMap)[nextTariff]));
     } else if (nextProvider !== "user_provider") {
       setPriceDraft(String(resolveProviderTariff(nextProvider as Exclude<ChargingProviderType, "custom">)[nextTariff]));
+    }
+  }
+
+  async function applySchedule() {
+    if (busy) return;
+    const userProviderId = provider.startsWith("up_") ? provider.slice(3) : undefined;
+    setApplyingSchedule(true);
+    onSavingChange?.(true);
+    try {
+      const result = await (previewSave ?? updateChargingSessionTariff)({
+        sessionId: session.id,
+        tariffType,
+        providerType: userProviderId ? "user_provider" : provider as ChargingProviderType,
+        userProviderId,
+        applySchedule: true,
+      });
+      if (!result.ok) {
+        toast.error(
+          result.error === "no_schedule"
+            ? (t("charging.tariff.noTimeWindows") as string)
+            : result.error,
+        );
+        return;
+      }
+      if (!previewSave) {
+        await Promise.all([
+          qc.invalidateQueries({ queryKey: queryKeys.session(session.id) }),
+          qc.invalidateQueries({ queryKey: queryKeys.sessions }),
+        ]);
+      }
+      toast.success(t("charging.tariff.scheduleApplied") as string);
+      onSaved?.();
+    } catch {
+      toast.error(t("charging.tariff.saveError") as string);
+    } finally {
+      setApplyingSchedule(false);
+      onSavingChange?.(false);
     }
   }
 
@@ -142,7 +196,7 @@ export function ChargingSessionTariffForm({
               setProvider(value);
               applyPreset(value, tariffType);
             }}
-            disabled={saving}
+            disabled={busy}
             modal={false}
             items={providers}
           >
@@ -165,7 +219,7 @@ export function ChargingSessionTariffForm({
               setTariffType(value);
               applyPreset(provider, value);
             }}
-            disabled={saving}
+            disabled={busy}
             modal={false}
             items={tariffs}
           >
@@ -191,18 +245,36 @@ export function ChargingSessionTariffForm({
             inputMode="decimal"
             value={priceDraft}
             onChange={(event) => setPriceDraft(event.target.value)}
-            disabled={saving}
+            disabled={busy}
             className="h-11 rounded-2xl text-sm"
           />
         </div>
       </div>
+      {hasTimeWindows ? (
+        <div className="space-y-2 rounded-2xl border border-[var(--voltflow-green)]/25 bg-[var(--voltflow-green)]/5 p-3">
+          <p className="text-xs text-muted-foreground">
+            {t("charging.tariff.timeWindowsAvailable")}
+          </p>
+          <Button
+            type="button"
+            variant="outline"
+            className="h-11 w-full rounded-full text-sm font-semibold"
+            disabled={busy}
+            onClick={() => void applySchedule()}
+          >
+            {applyingSchedule
+              ? t("common.saving")
+              : t("charging.tariff.applyTimeWindows")}
+          </Button>
+        </div>
+      ) : null}
       <div className="flex gap-2">
         {onCancel ? (
-          <Button type="button" variant="outline" className="h-11 rounded-full" disabled={saving} onClick={onCancel}>
+          <Button type="button" variant="outline" className="h-11 rounded-full" disabled={busy} onClick={onCancel}>
             {t("common.cancel")}
           </Button>
         ) : null}
-        <Button type="submit" variant={onCancel ? "default" : "secondary"} className="h-11 flex-1 rounded-full text-sm font-semibold" disabled={saving}>
+        <Button type="submit" variant={onCancel ? "default" : "secondary"} className="h-11 flex-1 rounded-full text-sm font-semibold" disabled={busy}>
           {saving ? t("common.saving") : t("charging.tariff.save")}
         </Button>
       </div>

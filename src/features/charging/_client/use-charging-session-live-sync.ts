@@ -145,6 +145,9 @@ export function useChargingSessionLiveSync({
                 current_percent: completion.progress.currentPercent,
                 charged_energy_kwh: completion.progress.chargedEnergyKwh,
                 estimated_cost: completion.progress.estimatedCost,
+                ...(row.tariff_schedule
+                  ? { price_per_kwh: completion.progress.weightedPricePerKwh }
+                  : {}),
                 status: "completed",
                 stopped_at: completion.stoppedAt,
               }
@@ -174,6 +177,10 @@ export function useChargingSessionLiveSync({
             current_percent: interruptState.currentPercent,
             charged_energy_kwh: interruptState.chargedEnergyKwh,
             estimated_cost: interruptState.estimatedCost,
+            ...(row.tariff_schedule &&
+            interruptState.weightedPricePerKwh != null
+              ? { price_per_kwh: interruptState.weightedPricePerKwh }
+              : {}),
             status: "stopped",
             stopped_at: stoppedAt,
           })
@@ -192,6 +199,10 @@ export function useChargingSessionLiveSync({
                 current_percent: interruptState.currentPercent,
                 charged_energy_kwh: interruptState.chargedEnergyKwh,
                 estimated_cost: interruptState.estimatedCost,
+                ...(row.tariff_schedule &&
+                interruptState.weightedPricePerKwh != null
+                  ? { price_per_kwh: interruptState.weightedPricePerKwh }
+                  : {}),
                 status: "stopped",
                 stopped_at: stoppedAt,
               }

@@ -3,6 +3,12 @@
  * Rates use charger AC power; battery fill rate follows (P / E_batt) * 100 %/h.
  */
 
+import { splitChargingCostBySchedule } from "./tariff-schedule.ts";
+import type {
+  SessionTariffSchedule,
+  TariffBreakdownItem,
+} from "../../../types/database.ts";
+
 export type ChargingParams = {
   startPercent: number;
   targetPercent: number;
@@ -10,6 +16,10 @@ export type ChargingParams = {
   chargerPowerKw: number;
   efficiencyPercent: number;
   pricePerKwh: number;
+  /** Immutable snapshot of tariff time windows active when the session was priced. */
+  tariffSchedule?: SessionTariffSchedule | null;
+  /** Wall-clock session start in ms, required to apply `tariffSchedule`. */
+  startedAtMs?: number | null;
 };
 
 export const OBSERVED_ETA_MIN_ELAPSED_SECONDS = 15 * 60;
@@ -252,16 +262,94 @@ export type DerivedChargingState = {
   elapsedSeconds: number;
   remainingSeconds: number;
   isComplete: boolean;
+  /** Effective weighted-average price used for `estimatedCost` (schedule-aware). */
+  weightedPricePerKwh?: number;
+  /** Per-window energy/cost rows when a tariff schedule split this interval. */
+  tariffBreakdown?: TariffBreakdownItem[];
   chargedEnergySource?: "bms" | "estimate";
 };
+
+export type ScheduleCostResult = {
+  estimatedCost: number;
+  weightedPricePerKwh: number;
+  breakdown?: TariffBreakdownItem[];
+};
+
+function validTimeMs(value: number | null | undefined): value is number {
+  return typeof value === "number" && Number.isFinite(value);
+}
+
+/**
+ * Cost for `energyKwh` delivered over `[startedAtMs, endedAtMs]`. A schedule snapshot
+ * splits the energy by time across its windows (base price outside them); without a
+ * snapshot the historical flat `pricePerKwh` formula applies.
+ */
+export function scheduleAwareCost({
+  energyKwh,
+  pricePerKwh,
+  tariffSchedule,
+  startedAtMs,
+  endedAtMs,
+}: {
+  energyKwh: number;
+  pricePerKwh: number;
+  tariffSchedule?: SessionTariffSchedule | null;
+  startedAtMs?: number | null;
+  endedAtMs?: number | null;
+}): ScheduleCostResult {
+  const energy = Number.isFinite(energyKwh) && energyKwh > 0 ? energyKwh : 0;
+  if (
+    tariffSchedule &&
+    validTimeMs(startedAtMs) &&
+    validTimeMs(endedAtMs) &&
+    endedAtMs > startedAtMs
+  ) {
+    const split = splitChargingCostBySchedule({
+      schedule: tariffSchedule,
+      startedAtMs,
+      endedAtMs,
+      energyKwh: energy,
+    });
+    return {
+      estimatedCost: split.totalCost,
+      weightedPricePerKwh: split.weightedPricePerKwh,
+      breakdown: split.items,
+    };
+  }
+  const price = Number.isFinite(pricePerKwh) && pricePerKwh >= 0 ? pricePerKwh : 0;
+  return {
+    estimatedCost: costFromGridEnergy(energy, price),
+    weightedPricePerKwh: price,
+  };
+}
+
+/** End of the charged interval when measured progress reaches the target SOC. */
+function targetReachedEndMs(
+  params: ChargingParams,
+  startedAtMs: number,
+  observedAtMs: number,
+): number {
+  const rate = percentPerSecond(params);
+  if (!(rate > 0)) return observedAtMs;
+  const secondsToTarget = Math.max(
+    0,
+    (params.targetPercent - params.startPercent) / rate,
+  );
+  return Math.min(observedAtMs, startedAtMs + secondsToTarget * 1000);
+}
 
 /** Final session progress from a measured SOC (live/telemetry), not wall-clock math. */
 export function deriveSessionProgressFromSoc(
   params: ChargingParams,
   soc: number,
+  options?: { endedAtMs?: number | null },
 ): Pick<
   DerivedChargingState,
-  "currentPercent" | "chargedEnergyKwh" | "estimatedCost"
+  | "currentPercent"
+  | "chargedEnergyKwh"
+  | "estimatedCost"
+  | "weightedPricePerKwh"
+  | "tariffBreakdown"
 > {
   const currentPercent = Math.min(
     params.targetPercent,
@@ -276,11 +364,44 @@ export function deriveSessionProgressFromSoc(
     batteryEnergyKwh,
     params.efficiencyPercent,
   );
-  const estimatedCost = costFromGridEnergy(
+  const startedAtMs = params.startedAtMs;
+  const observedEndMs = validTimeMs(options?.endedAtMs) ? options!.endedAtMs! : null;
+  let endedAtMs = observedEndMs;
+  if (validTimeMs(startedAtMs)) {
+    const rate = percentPerSecond(params);
+    if (currentPercent + 1e-9 >= params.targetPercent) {
+      const observed =
+        observedEndMs != null
+          ? observedEndMs
+          : rate > 0
+            ? startedAtMs +
+              ((params.targetPercent - params.startPercent) / rate) * 1000
+            : startedAtMs;
+      endedAtMs = targetReachedEndMs(params, startedAtMs, observed);
+    } else if (observedEndMs == null) {
+      // No observation time: derive the charged interval from the SOC gain at the
+      // configured charger rate (same rate deriveChargingState projects with).
+      endedAtMs =
+        rate > 0
+          ? startedAtMs +
+            ((currentPercent - params.startPercent) / rate) * 1000
+          : startedAtMs;
+    }
+  }
+  const cost = scheduleAwareCost({
+    energyKwh: chargedEnergyKwh,
+    pricePerKwh: params.pricePerKwh,
+    tariffSchedule: params.tariffSchedule,
+    startedAtMs,
+    endedAtMs,
+  });
+  return {
+    currentPercent,
     chargedEnergyKwh,
-    params.pricePerKwh,
-  );
-  return { currentPercent, chargedEnergyKwh, estimatedCost };
+    estimatedCost: cost.estimatedCost,
+    weightedPricePerKwh: cost.weightedPricePerKwh,
+    tariffBreakdown: cost.breakdown,
+  };
 }
 
 export function deriveChargingState(
@@ -301,8 +422,14 @@ export function deriveChargingState(
     : elapsedSeconds;
 
   const chargedEnergyKwh = (params.chargerPowerKw * activeSeconds) / 3600;
-  const estimatedCost =
-    costPerSecond(params.pricePerKwh, params.chargerPowerKw) * activeSeconds;
+  const cost = scheduleAwareCost({
+    energyKwh: chargedEnergyKwh,
+    pricePerKwh: params.pricePerKwh,
+    tariffSchedule: params.tariffSchedule,
+    startedAtMs: validTimeMs(params.startedAtMs) ? params.startedAtMs : startedAtMs,
+    endedAtMs: startedAtMs + activeSeconds * 1000,
+  });
+  const estimatedCost = cost.estimatedCost;
 
   const remainingPercent = Math.max(0, params.targetPercent - currentPercent);
   const remainingSeconds =
@@ -312,6 +439,8 @@ export function deriveChargingState(
     currentPercent,
     chargedEnergyKwh,
     estimatedCost,
+    weightedPricePerKwh: cost.weightedPricePerKwh,
+    tariffBreakdown: cost.breakdown,
     elapsedSeconds: activeSeconds,
     remainingSeconds: Number.isFinite(remainingSeconds) ? remainingSeconds : 0,
     isComplete,
@@ -338,18 +467,23 @@ export function clampDerivedToSocCeiling(
   params: ChargingParams,
   latestSoc: number | null,
   secondsSinceLatestSoc: number,
+  options?: { nowMs?: number | null },
 ): DerivedChargingState {
   if (latestSoc == null) return state;
   const rate = percentPerSecond(params);
   const bridge = rate > 0 ? rate * Math.max(0, secondsSinceLatestSoc) : 0;
   const ceiling = Math.min(params.targetPercent, latestSoc + bridge);
   if (state.currentPercent <= ceiling) return state;
-  const progress = deriveSessionProgressFromSoc(params, ceiling);
+  const progress = deriveSessionProgressFromSoc(params, ceiling, {
+    endedAtMs: options?.nowMs,
+  });
   return {
     ...state,
     currentPercent: progress.currentPercent,
     chargedEnergyKwh: progress.chargedEnergyKwh,
     estimatedCost: progress.estimatedCost,
+    weightedPricePerKwh: progress.weightedPricePerKwh,
+    tariffBreakdown: progress.tariffBreakdown,
     isComplete: progress.currentPercent >= params.targetPercent,
   };
 }

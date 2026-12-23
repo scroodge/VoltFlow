@@ -1,10 +1,13 @@
 import { haversineDistanceM } from "./home-charger-geofence.ts";
+import { buildTariffScheduleSnapshot } from "../features/charging/_domain/tariff-schedule.ts";
 import type {
   ChargingProviderType,
   ChargingTariffLocationRow,
   ChargingTariffType,
   Profile,
+  SessionTariffSchedule,
   UserProviderRow,
+  UserTariffTimeWindowRow,
 } from "../types/database.ts";
 export const COMMERCIAL_AC_MIN_KW = 4;
 export const FAST_DC_MIN_KW = 10;
@@ -24,7 +27,40 @@ export type TariffResolution = {
   pricePerKwh: number;
   source: "manual" | "location" | "power";
   locationPresetId: string | null;
+  /** Snapshot of time windows for this price source (null = flat price). */
+  tariffSchedule: SessionTariffSchedule | null;
+  /** Manual price or location `price_per_kwh_override`: never split by time. */
+  priceOverridden: boolean;
 };
+
+function scheduleForSource({
+  rows,
+  timezone,
+  providerType,
+  userProviderId,
+  tariffType,
+  basePricePerKwh,
+}: {
+  rows: readonly UserTariffTimeWindowRow[] | undefined;
+  timezone: string | null | undefined;
+  providerType: ChargingProviderType;
+  userProviderId: string | null;
+  tariffType: ChargingTariffType;
+  basePricePerKwh: number;
+}): SessionTariffSchedule | null {
+  if (!rows?.length) return null;
+  let owner: string | null;
+  if (providerType === "custom") owner = null;
+  else if (providerType === "user_provider" && userProviderId) owner = userProviderId;
+  else return null;
+  return buildTariffScheduleSnapshot({
+    rows,
+    userProviderId: owner,
+    tariffType,
+    basePricePerKwh,
+    timezone,
+  });
+}
 
 export const PROVIDER_LABELS: Record<ChargingProviderType, string> = {
   home: "Home",
@@ -203,6 +239,14 @@ export function resolveSessionTariff(params: {
   locationPresets: ChargingTariffLocationRow[];
   profile: TariffPriceProfile | null | undefined;
   userProviderMap?: UserProviderMap;
+  tariffWindows?: readonly UserTariffTimeWindowRow[];
+  timezone?: string | null;
+  /** Start form: a provider/tariff pick with windows uses its schedule when the
+   *  entered price equals the source's base price; any other price is an override. */
+  useProviderScheduleWhenBasePrice?: boolean;
+  /** Explicit start-form signal: true when the user typed the price (manual override),
+   *  false when the price field still follows the selected provider/tariff base price. */
+  priceManuallyEdited?: boolean;
 }): TariffResolution {
   const manualPrice = Number(params.manualPricePerKwh ?? 0);
   const providerType = normalizeProviderType(params.manualProviderType ?? "custom");
@@ -212,6 +256,39 @@ export function resolveSessionTariff(params: {
     const tariffType = normalizeTariffType(
       params.manualTariffType ?? resolveTariffTypeByPower(params.chargerPowerKw),
     );
+    if (params.useProviderScheduleWhenBasePrice) {
+      const basePricePerKwh = resolveTariffPrice(
+        tariffType,
+        params.profile,
+        providerType,
+        userProviderId,
+        params.userProviderMap,
+      );
+      const schedule = scheduleForSource({
+        rows: params.tariffWindows,
+        timezone: params.timezone,
+        providerType,
+        userProviderId,
+        tariffType,
+        basePricePerKwh,
+      });
+      const priceMatchesBase =
+        params.priceManuallyEdited === false ||
+        (params.priceManuallyEdited !== true &&
+          Math.abs(manualPrice - basePricePerKwh) < 1e-9);
+      if (schedule && priceMatchesBase) {
+        return {
+          tariffType,
+          providerType,
+          userProviderId,
+          pricePerKwh: basePricePerKwh,
+          source: "power",
+          locationPresetId: null,
+          tariffSchedule: schedule,
+          priceOverridden: false,
+        };
+      }
+    }
     return {
       tariffType,
       providerType,
@@ -219,6 +296,8 @@ export function resolveSessionTariff(params: {
       pricePerKwh: manualPrice,
       source: "manual",
       locationPresetId: null,
+      tariffSchedule: null,
+      priceOverridden: true,
     };
   }
 
@@ -229,22 +308,34 @@ export function resolveSessionTariff(params: {
     const matchedUserProviderId =
       matchedProvider === "user_provider" ? (matched.user_provider_id ?? null) : null;
     const override = Number(matched.price_per_kwh_override ?? 0);
+    const priceOverridden = override > 0;
+    const pricePerKwh = priceOverridden
+      ? override
+      : resolveTariffPrice(
+          type,
+          params.profile,
+          matchedProvider,
+          matchedUserProviderId,
+          params.userProviderMap,
+        );
     return {
       tariffType: type,
       providerType: matchedProvider,
       userProviderId: matchedUserProviderId,
-      pricePerKwh:
-        override > 0
-          ? override
-          : resolveTariffPrice(
-              type,
-              params.profile,
-              matchedProvider,
-              matchedUserProviderId,
-              params.userProviderMap,
-            ),
+      pricePerKwh,
       source: "location",
       locationPresetId: matched.id,
+      tariffSchedule: priceOverridden
+        ? null
+        : scheduleForSource({
+            rows: params.tariffWindows,
+            timezone: params.timezone,
+            providerType: matchedProvider,
+            userProviderId: matchedUserProviderId,
+            tariffType: type,
+            basePricePerKwh: pricePerKwh,
+          }),
+      priceOverridden,
     };
   }
 
@@ -257,12 +348,22 @@ export function resolveSessionTariff(params: {
   const autoProvider: ChargingProviderType =
     tariffType === "home" ? (defaultHomeProvider ? "user_provider" : "custom") : "custom";
   const autoUserProviderId = autoProvider === "user_provider" ? (defaultHomeProvider?.id ?? null) : null;
+  const pricePerKwh = resolveTariffPrice(tariffType, params.profile, autoProvider, autoUserProviderId, params.userProviderMap);
   return {
     tariffType,
     providerType: autoProvider,
     userProviderId: autoUserProviderId,
-    pricePerKwh: resolveTariffPrice(tariffType, params.profile, autoProvider, autoUserProviderId, params.userProviderMap),
+    pricePerKwh,
     source: "power",
     locationPresetId: null,
+    tariffSchedule: scheduleForSource({
+      rows: params.tariffWindows,
+      timezone: params.timezone,
+      providerType: autoProvider,
+      userProviderId: autoUserProviderId,
+      tariffType,
+      basePricePerKwh: pricePerKwh,
+    }),
+    priceOverridden: false,
   };
 }

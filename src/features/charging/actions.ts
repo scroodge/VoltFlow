@@ -5,9 +5,15 @@ import { z } from "zod";
 
 import { createClient } from "@/lib/supabase/server";
 import { captureSessionEndDelta } from "@/lib/voltflowmate/charge-end-delta";
-import { costFromGridEnergy, deriveChargingState } from "@/features/charging/domain";
+import {
+  buildTariffScheduleSnapshot,
+  capChargeIntervalEndMs,
+  costFromGridEnergy,
+  deriveChargingState,
+  splitChargingCostBySchedule,
+} from "@/features/charging/domain";
 import { efficiencyPercentForTariff } from "@/lib/charging-efficiency";
-import { mapChargingTariffLocation, mapUserProvider } from "@/lib/db-map";
+import { mapChargingTariffLocation, mapUserProvider, mapUserTariffTimeWindow } from "@/lib/db-map";
 import { resolveStopProgressForSession } from "./_server/charging-session-finalize";
 import { resolveAutoCompletionProgress } from "./_server/charging-session-auto-complete";
 import {
@@ -18,6 +24,7 @@ import {
   matchNearestTariffLocation,
   PROVIDER_LABELS,
   resolveSessionTariff,
+  resolveTariffPrice,
   userProvidersFromRows,
 } from "@/lib/charging-tariffs";
 import {
@@ -37,6 +44,7 @@ const startSchema = z.object({
     .optional(),
   userProviderId: z.string().uuid().optional(),
   chargerPowerKw: z.coerce.number().positive().max(350).optional(),
+  priceManuallyEdited: z.boolean().optional(),
 });
 
 export async function startChargingSession(input: z.infer<typeof startSchema>) {
@@ -83,32 +91,42 @@ export async function startChargingSession(input: z.infer<typeof startSchema>) {
     await captureSessionEndDelta(supabase, superseded.id);
   }
 
-  const [{ data: liveRows }, { data: profile }, { data: rawPresets }, { data: rawUserProviders }] =
-    await Promise.all([
-      supabase
-        .from("bydmate_live_snapshots")
-        .select("location")
-        .eq("user_id", user.id)
-        .order("received_at", { ascending: false })
-        .limit(1),
-      supabase
-        .from("profiles")
-        .select(
-          "default_price_per_kwh,home_price_per_kwh,commercial_ac_price_per_kwh,fast_dc_price_per_kwh",
-        )
-        .eq("id", user.id)
-        .maybeSingle(),
-      supabase
-        .from("charging_tariff_locations")
-        .select("*")
-        .eq("user_id", user.id),
-      supabase
-        .from("user_providers")
-        .select("*")
-        .eq("user_id", user.id),
-    ]);
+  const [
+    { data: liveRows },
+    { data: profile },
+    { data: rawPresets },
+    { data: rawUserProviders },
+    { data: rawTariffWindows },
+  ] = await Promise.all([
+    supabase
+      .from("bydmate_live_snapshots")
+      .select("location")
+      .eq("user_id", user.id)
+      .order("received_at", { ascending: false })
+      .limit(1),
+    supabase
+      .from("profiles")
+      .select(
+        "default_price_per_kwh,home_price_per_kwh,commercial_ac_price_per_kwh,fast_dc_price_per_kwh,timezone",
+      )
+      .eq("id", user.id)
+      .maybeSingle(),
+    supabase
+      .from("charging_tariff_locations")
+      .select("*")
+      .eq("user_id", user.id),
+    supabase
+      .from("user_providers")
+      .select("*")
+      .eq("user_id", user.id),
+    supabase
+      .from("user_tariff_time_windows")
+      .select("*")
+      .eq("user_id", user.id),
+  ]);
 
   const liveLocation = liveRows?.[0]?.location as { lat?: number; lon?: number } | null | undefined;
+  const profileRow = profile as Record<string, unknown> | null;
   const locationPresets = (rawPresets ?? []).map((row) =>
     mapChargingTariffLocation(row as Record<string, unknown>),
   );
@@ -124,8 +142,14 @@ export async function startChargingSession(input: z.infer<typeof startSchema>) {
     chargerPowerKw,
     location: liveLocation,
     locationPresets,
-    profile,
+    profile: profileRow as never,
     userProviderMap,
+    tariffWindows: (rawTariffWindows ?? []).map((row) =>
+      mapUserTariffTimeWindow(row as Record<string, unknown>),
+    ),
+    timezone: profileRow?.timezone == null ? null : String(profileRow.timezone),
+    useProviderScheduleWhenBasePrice: true,
+    priceManuallyEdited: parsed.data.priceManuallyEdited,
   });
 
   const { data: session, error: insertError } = await supabase
@@ -148,6 +172,7 @@ export async function startChargingSession(input: z.infer<typeof startSchema>) {
           ? new Date().toISOString()
           : null,
       price_per_kwh: tariff.pricePerKwh,
+      tariff_schedule: tariff.tariffSchedule,
       charged_energy_kwh: 0,
       estimated_cost: 0,
       status: "charging" as SessionStatus,
@@ -201,6 +226,7 @@ export async function stopChargingSession(sessionId: string) {
       current_percent: progress.currentPercent,
       charged_energy_kwh: progress.chargedEnergyKwh,
       estimated_cost: progress.estimatedCost,
+      price_per_kwh: progress.weightedPricePerKwh,
       status: "stopped" as SessionStatus,
       stopped_at: now.toISOString(),
     })
@@ -266,6 +292,7 @@ export async function completeChargingSession(sessionId: string) {
       current_percent: progress.currentPercent,
       charged_energy_kwh: progress.chargedEnergyKwh,
       estimated_cost: progress.estimatedCost,
+      price_per_kwh: progress.weightedPricePerKwh,
       status: "completed" as SessionStatus,
       stopped_at: stoppedAt,
     })
@@ -289,7 +316,10 @@ const updateTariffSchema = z.object({
   tariffType: z.enum(["home", "commercial_ac", "fast_dc"]),
   providerType: z.enum(["home", "malanka", "evika", "forevo", "zaryadka", "batterfly", "user_provider", "custom"]),
   userProviderId: z.string().uuid().optional(),
-  pricePerKwh: z.coerce.number().min(0).max(999),
+  pricePerKwh: z.coerce.number().min(0).max(999).optional(),
+  /** Reprice the session from the selected source's current time windows instead
+   *  of a flat manual price. An explicit correction for an existing session. */
+  applySchedule: z.boolean().optional(),
 });
 
 export async function updateChargingSessionTariff(
@@ -314,12 +344,104 @@ export async function updateChargingSessionTariff(
     return { ok: false as const, error: "Charging session not found" };
   }
 
-  const pricePerKwh = parsed.data.pricePerKwh;
-  // A tariff edit reprices stored energy without overwriting live charging progress.
-  const estimatedCost = costFromGridEnergy(
+  const applySchedule = parsed.data.applySchedule === true;
+  if (!applySchedule && parsed.data.pricePerKwh === undefined) {
+    return { ok: false as const, error: "Invalid input" };
+  }
+
+  let pricePerKwh = parsed.data.pricePerKwh ?? 0;
+  let estimatedCost = costFromGridEnergy(
     Number(session.charged_energy_kwh ?? 0),
     pricePerKwh,
   );
+  let tariffSchedule: ReturnType<typeof buildTariffScheduleSnapshot> = null;
+
+  if (applySchedule) {
+    const [profileResult, windowsResult, providersResult] = await Promise.all([
+      supabase
+        .from("profiles")
+        .select(
+          "default_price_per_kwh,home_price_per_kwh,commercial_ac_price_per_kwh,fast_dc_price_per_kwh,timezone",
+        )
+        .eq("id", user.id)
+        .maybeSingle(),
+      supabase
+        .from("user_tariff_time_windows")
+        .select("*")
+        .eq("user_id", user.id),
+      supabase.from("user_providers").select("*").eq("user_id", user.id),
+    ]);
+    for (const result of [profileResult, windowsResult, providersResult]) {
+      if (result.error) return { ok: false as const, error: result.error.message };
+    }
+
+    const providerType = parsed.data.providerType;
+    const userProviderId =
+      providerType === "user_provider" ? (parsed.data.userProviderId ?? null) : null;
+    const ownerId: string | null | undefined =
+      providerType === "custom"
+        ? null
+        : providerType === "user_provider"
+          ? userProviderId
+          : undefined;
+    const profileRow = profileResult.data as Record<string, unknown> | null;
+    const userProviderMap = userProvidersFromRows(
+      (providersResult.data ?? []).map((row) =>
+        mapUserProvider(row as Record<string, unknown>),
+      ),
+    );
+    if (ownerId !== undefined) {
+      const basePricePerKwh = resolveTariffPrice(
+        parsed.data.tariffType,
+        profileRow as never,
+        providerType,
+        userProviderId,
+        userProviderMap,
+      );
+      tariffSchedule = buildTariffScheduleSnapshot({
+        rows: (windowsResult.data ?? []).map((row) =>
+          mapUserTariffTimeWindow(row as Record<string, unknown>),
+        ),
+        userProviderId: ownerId,
+        tariffType: parsed.data.tariffType,
+        basePricePerKwh,
+        timezone: profileRow?.timezone ?? null,
+      });
+    }
+    if (!tariffSchedule) {
+      return { ok: false as const, error: "no_schedule" };
+    }
+
+    const startedAtMs = session.started_at
+      ? Date.parse(session.started_at)
+      : Number.NaN;
+    if (!Number.isFinite(startedAtMs)) {
+      return { ok: false as const, error: "Charging session has no start time" };
+    }
+    const rawEndMs = session.stopped_at
+      ? Date.parse(session.stopped_at)
+      : Date.now();
+    const cappedEndMs = capChargeIntervalEndMs({
+      startedAtMs,
+      intervalEndMs: Number.isFinite(rawEndMs) ? Math.max(startedAtMs, rawEndMs) : startedAtMs,
+      startPercent: Number(session.start_percent),
+      targetPercent: Number(session.target_percent),
+      chargerPowerKw: Number(session.charger_power_kw),
+      batteryCapacityKwh: Number(session.battery_capacity_kwh),
+      achievedPercent: Number(session.current_percent),
+    });
+    const split = splitChargingCostBySchedule({
+      schedule: tariffSchedule,
+      startedAtMs,
+      endedAtMs: Math.max(startedAtMs, cappedEndMs),
+      energyKwh: Number(session.charged_energy_kwh ?? 0),
+    });
+    pricePerKwh = split.weightedPricePerKwh;
+    estimatedCost = split.totalCost;
+  } else {
+    // A flat manual tariff edit reprices stored energy without a schedule snapshot.
+    tariffSchedule = null;
+  }
 
   const { error: updateError } = await supabase
     .from("charging_sessions")
@@ -334,6 +456,7 @@ export async function updateChargingSessionTariff(
         parsed.data.providerType !== "custom" && parsed.data.providerType !== "user_provider"
           ? new Date().toISOString() : null,
       price_per_kwh: pricePerKwh,
+      tariff_schedule: tariffSchedule,
       estimated_cost: estimatedCost,
     })
     .eq("id", parsed.data.sessionId)
@@ -379,17 +502,19 @@ export async function syncChargingSessionTariffFromGps(
     return { ok: true as const, applied: false as const };
   }
 
-  const [{ data: profile }, { data: rawPresets }, { data: rawUserProviders }] = await Promise.all([
-    supabase
-      .from("profiles")
-      .select(
-        "default_price_per_kwh,home_price_per_kwh,commercial_ac_price_per_kwh,fast_dc_price_per_kwh",
-      )
-      .eq("id", user.id)
-      .maybeSingle(),
-    supabase.from("charging_tariff_locations").select("*").eq("user_id", user.id),
-    supabase.from("user_providers").select("*").eq("user_id", user.id),
-  ]);
+  const [{ data: profile }, { data: rawPresets }, { data: rawUserProviders }, { data: rawTariffWindows }] =
+    await Promise.all([
+      supabase
+        .from("profiles")
+        .select(
+          "default_price_per_kwh,home_price_per_kwh,commercial_ac_price_per_kwh,fast_dc_price_per_kwh,timezone",
+        )
+        .eq("id", user.id)
+        .maybeSingle(),
+      supabase.from("charging_tariff_locations").select("*").eq("user_id", user.id),
+      supabase.from("user_providers").select("*").eq("user_id", user.id),
+      supabase.from("user_tariff_time_windows").select("*").eq("user_id", user.id),
+    ]);
 
   const locationPresets = (rawPresets ?? []).map((row) =>
     mapChargingTariffLocation(row as Record<string, unknown>),
@@ -397,12 +522,17 @@ export async function syncChargingSessionTariffFromGps(
   const userProviderMap = userProvidersFromRows(
     (rawUserProviders ?? []).map((row) => mapUserProvider(row as Record<string, unknown>)),
   );
+  const profileRow = profile as Record<string, unknown> | null;
   const tariff = resolveSessionTariff({
     chargerPowerKw: Number(session.charger_power_kw),
     location: { lat: parsed.data.lat, lon: parsed.data.lon },
     locationPresets,
-    profile,
+    profile: profileRow as never,
     userProviderMap,
+    tariffWindows: (rawTariffWindows ?? []).map((row) =>
+      mapUserTariffTimeWindow(row as Record<string, unknown>),
+    ),
+    timezone: profileRow?.timezone == null ? null : String(profileRow.timezone),
   });
 
   if (!shouldAutoApplyTariffResolution(tariff)) {
@@ -431,6 +561,8 @@ export async function syncChargingSessionTariffFromGps(
         chargerPowerKw: session.charger_power_kw,
         efficiencyPercent: session.efficiency_percent,
         pricePerKwh,
+        tariffSchedule: tariff.tariffSchedule,
+        startedAtMs: Date.parse(session.started_at),
       },
       Date.parse(session.started_at),
       Date.now(),
@@ -448,6 +580,7 @@ export async function syncChargingSessionTariffFromGps(
       user_provider_id: tariff.userProviderId,
       tariff_manual: false,
       price_per_kwh: pricePerKwh,
+      tariff_schedule: tariff.tariffSchedule,
       estimated_cost: estimatedCost,
       charged_energy_kwh: chargedEnergyKwh,
       current_percent: currentPercent,

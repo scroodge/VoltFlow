@@ -4,7 +4,10 @@ import {
   TELEMETRY_CHARGE_POWER_THRESHOLD_KW,
 } from "../_domain/telemetry-charging.ts";
 import { snapshotSoc } from "../_domain/charging-live.ts";
-import type { VoltflowMateLiveSnapshotRow } from "@/types/database";
+import type {
+  SessionTariffSchedule,
+  VoltflowMateLiveSnapshotRow,
+} from "@/types/database";
 
 const CHARGE_POWER_THRESHOLD_KW = TELEMETRY_CHARGE_POWER_THRESHOLD_KW;
 
@@ -29,6 +32,7 @@ export type ReconcileChargingSession = {
   charger_power_kw: number;
   efficiency_percent: number;
   price_per_kwh: number;
+  tariff_schedule?: SessionTariffSchedule | null;
   energy_overridden: boolean;
   charged_energy_kwh: number;
   estimated_cost: number;
@@ -146,7 +150,13 @@ function storedProgressMismatch(session: ReconcileChargingSession): boolean {
     session.target_percent,
     Math.max(session.start_percent, session.current_percent),
   );
-  const expected = deriveSessionProgressFromSoc(chargingParamsFromSession(session), soc);
+  const expected = deriveSessionProgressFromSoc(
+    chargingParamsFromSession(session),
+    soc,
+    {
+      endedAtMs: session.stopped_at ? Date.parse(session.stopped_at) : null,
+    },
+  );
   return (
     Math.abs(session.charged_energy_kwh - expected.chargedEnergyKwh) > 0.05 ||
     Math.abs(session.estimated_cost - expected.estimatedCost) > 0.05
@@ -166,6 +176,8 @@ function chargingParamsFromSession(row: ReconcileChargingSession): ChargingParam
     chargerPowerKw: row.charger_power_kw,
     efficiencyPercent: row.efficiency_percent,
     pricePerKwh: row.price_per_kwh,
+    tariffSchedule: row.tariff_schedule ?? null,
+    startedAtMs: row.started_at ? Date.parse(row.started_at) : null,
   };
 }
 
@@ -294,8 +306,12 @@ export function buildSilenceClosePatch({
   const finalSoc = reachedTarget
     ? session.target_percent
     : Math.min(session.target_percent, measuredSoc);
-  const progress = deriveSessionProgressFromSoc(chargingParamsFromSession(session), finalSoc);
   const stopMs = Math.max(startMs, lastSampleMs ?? startMs);
+  const progress = deriveSessionProgressFromSoc(
+    chargingParamsFromSession(session),
+    finalSoc,
+    { endedAtMs: stopMs },
+  );
 
   return {
     current_percent: progress.currentPercent,
@@ -304,6 +320,9 @@ export function buildSilenceClosePatch({
       : {
           charged_energy_kwh: progress.chargedEnergyKwh,
           estimated_cost: progress.estimatedCost,
+          ...(session.tariff_schedule
+            ? { price_per_kwh: progress.weightedPricePerKwh }
+            : {}),
         }),
     status: reachedTarget ? ("completed" as const) : ("stopped" as const),
     stopped_at: new Date(stopMs).toISOString(),
@@ -339,7 +358,10 @@ export function buildReconciledSessionPatch({
     : Math.min(session.target_percent, measuredSoc);
 
   const params = chargingParamsFromSession(session);
-  const progress = deriveSessionProgressFromSoc(params, finalSoc);
+  const storedStopMs = session.stopped_at ? Date.parse(session.stopped_at) : null;
+  const progress = deriveSessionProgressFromSoc(params, finalSoc, {
+    endedAtMs: storedStopMs,
+  });
 
   // Energy/cost: always use SOC×capacity (the user's configured battery size), never
   // the BMS kwh_charged counter — BYD BMS only measures cell energy, missing thermal
@@ -400,11 +422,21 @@ export function buildReconciledSessionPatch({
   const stoppedAtMs = Math.min(hardEndMs, Math.max(...stopCandidates));
   if (stoppedAtMs < startMs) return null;
 
+  const nextProgress = deriveSessionProgressFromSoc(params, finalSoc, {
+    endedAtMs: stoppedAtMs,
+  });
+
   return {
-    current_percent: progress.currentPercent,
+    current_percent: nextProgress.currentPercent,
     ...(session.energy_overridden
       ? {}
-      : { charged_energy_kwh: chargedEnergyKwh, estimated_cost: estimatedCost }),
+      : {
+          charged_energy_kwh: nextProgress.chargedEnergyKwh,
+          estimated_cost: nextProgress.estimatedCost,
+          ...(session.tariff_schedule
+            ? { price_per_kwh: nextProgress.weightedPricePerKwh }
+            : {}),
+        }),
     status: reachedTarget ? ("completed" as const) : ("stopped" as const),
     stopped_at: new Date(stoppedAtMs).toISOString(),
   };

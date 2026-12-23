@@ -1,9 +1,10 @@
 import { isTelemetryCharging } from "./telemetry-charging.ts";
 import { snapshotMeasurementIsFresh } from "./measurement-freshness.ts";
 import {
-  costFromGridEnergy,
   energyFromGridKwh,
   energyNeededKwh,
+  percentPerSecond,
+  scheduleAwareCost,
   type ChargingParams,
   type DerivedChargingState,
 } from "./charging-math.ts";
@@ -325,12 +326,22 @@ export function deriveLiveChargingState({
     batteryEnergyKwh,
     params.efficiencyPercent,
   );
-  const estimatedCost = costFromGridEnergy(
-    chargedEnergyKwh,
-    params.pricePerKwh,
-  );
   const elapsedSeconds = Math.max(0, (nowMs - startedAtMs) / 1000);
   const isComplete = soc >= params.targetPercent;
+  const startedAt = params.startedAtMs ?? startedAtMs;
+  const rate = percentPerSecond(params);
+  const completionMs =
+    rate > 0
+      ? startedAt + ((params.targetPercent - params.startPercent) / rate) * 1000
+      : nowMs;
+  const chargeCost = scheduleAwareCost({
+    energyKwh: chargedEnergyKwh,
+    pricePerKwh: params.pricePerKwh,
+    tariffSchedule: params.tariffSchedule,
+    startedAtMs: startedAt,
+    endedAtMs: isComplete ? Math.min(nowMs, completionMs) : nowMs,
+  });
+  const estimatedCost = chargeCost.estimatedCost;
   const chargePowerKw = snapshotChargePowerKw(snapshot);
   const remainingGridEnergyKwh = energyFromGridKwh(
     energyNeededKwh(
@@ -345,6 +356,8 @@ export function deriveLiveChargingState({
     currentPercent,
     chargedEnergyKwh,
     estimatedCost,
+    weightedPricePerKwh: chargeCost.weightedPricePerKwh,
+    tariffBreakdown: chargeCost.breakdown,
     elapsedSeconds,
     remainingSeconds:
       !isComplete && chargePowerKw != null

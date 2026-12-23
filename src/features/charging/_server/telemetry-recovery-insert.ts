@@ -1,9 +1,13 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { resolveTariffPrice } from "../../../lib/charging-tariffs.ts";
 import { costFromGridEnergy } from "../_domain/charging-math.ts";
+import {
+  buildTariffScheduleSnapshot,
+  splitChargingCostBySchedule,
+} from "../_domain/tariff-schedule.ts";
 import { recoveryTailSessionToRepair } from "../_domain/recovery-session-repair.ts";
 import type { TelemetryRecoveryCandidate } from "../_domain/telemetry-recovery.ts";
-import type { Car, ChargingSessionRow } from "@/types/database";
+import type { Car, ChargingSessionRow, UserTariffTimeWindowRow } from "@/types/database";
 
 export type InsertRecoveredResult =
   | { ok: true; sessionId: string }
@@ -27,7 +31,7 @@ export async function insertRecoveredSession(
     candidate,
   }: { userId: string; car: Car; candidate: TelemetryRecoveryCandidate },
 ): Promise<InsertRecoveredResult> {
-  const [recoveredResult, closedResult, openResult, profileResult] =
+  const [recoveredResult, closedResult, openResult, profileResult, windowsResult] =
     await Promise.all([
       supabase
         .from("charging_sessions")
@@ -56,10 +60,14 @@ export async function insertRecoveredSession(
       supabase
         .from("profiles")
         .select(
-          "default_price_per_kwh,home_price_per_kwh,commercial_ac_price_per_kwh,fast_dc_price_per_kwh",
+          "default_price_per_kwh,home_price_per_kwh,commercial_ac_price_per_kwh,fast_dc_price_per_kwh,timezone",
         )
         .eq("id", userId)
         .maybeSingle(),
+      supabase
+        .from("user_tariff_time_windows")
+        .select("*")
+        .eq("user_id", userId),
     ]);
   if (recoveredResult.error)
     return { ok: false, error: recoveredResult.error.message };
@@ -68,6 +76,8 @@ export async function insertRecoveredSession(
   if (openResult.error) return { ok: false, error: openResult.error.message };
   if (profileResult.error)
     return { ok: false, error: profileResult.error.message };
+  if (windowsResult.error)
+    return { ok: false, error: windowsResult.error.message };
   if (recoveredResult.data) {
     return {
       ok: false,
@@ -98,10 +108,26 @@ export async function insertRecoveredSession(
     };
   }
 
-  const pricePerKwh = resolveTariffPrice(
-    candidate.tariffType,
-    profileResult.data,
-  );
+  const profileRow = profileResult.data as Record<string, unknown> | null;
+  const pricePerKwh = resolveTariffPrice(candidate.tariffType, profileRow as never);
+  const tariffSchedule = buildTariffScheduleSnapshot({
+    rows: (windowsResult.data ?? []) as UserTariffTimeWindowRow[],
+    userProviderId: null,
+    tariffType: candidate.tariffType,
+    basePricePerKwh: pricePerKwh,
+    timezone: profileRow?.timezone ?? null,
+  });
+  const startedAtMs = Date.parse(candidate.startedAt);
+  const stoppedAtMs = Date.parse(candidate.stoppedAt);
+  const scheduleSplit =
+    tariffSchedule && Number.isFinite(startedAtMs) && Number.isFinite(stoppedAtMs)
+      ? splitChargingCostBySchedule({
+          schedule: tariffSchedule,
+          startedAtMs,
+          endedAtMs: stoppedAtMs,
+          energyKwh: candidate.chargedEnergyKwh,
+        })
+      : null;
   const recoveredFields = {
     start_percent: candidate.startPercent,
     current_percent: candidate.endPercent,
@@ -114,9 +140,12 @@ export async function insertRecoveredSession(
     user_provider_id: null,
     tariff_manual: false,
     tariff_selected_at: null,
-    price_per_kwh: pricePerKwh,
+    tariff_schedule: tariffSchedule,
+    price_per_kwh: scheduleSplit?.weightedPricePerKwh ?? pricePerKwh,
     charged_energy_kwh: candidate.chargedEnergyKwh,
-    estimated_cost: costFromGridEnergy(candidate.chargedEnergyKwh, pricePerKwh),
+    estimated_cost:
+      scheduleSplit?.totalCost ??
+      costFromGridEnergy(candidate.chargedEnergyKwh, pricePerKwh),
     status: "completed" as const,
     started_at: candidate.startedAt,
     stopped_at: candidate.stoppedAt,

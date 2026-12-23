@@ -5,6 +5,7 @@ import {
 } from "@/lib/charging-efficiency";
 import { defaultPressureUnit, isPressureUnit } from "@/lib/pressure-units";
 import { isAuxBatteryChemistry } from "@/lib/vehicle/aux-battery-chemistry";
+import { normalizeTariffSchedule } from "@/features/charging/_domain/tariff-schedule";
 import type {
   ChargingSessionRow,
   Car,
@@ -13,6 +14,7 @@ import type {
   ChargingTariffLocationRow,
   Profile,
   UserProviderRow,
+  UserTariffTimeWindowRow,
 } from "@/types/database";
 
 function num(v: unknown, fallback = 0): number {
@@ -84,6 +86,7 @@ export function mapProfile(raw: Record<string, unknown>): Profile {
     telegram_username: raw.telegram_username == null ? null : String(raw.telegram_username),
     notify_channel: enumValue(raw.notify_channel, ["web_push", "telegram", "both"] as const, "web_push"),
     live_status_mode: enumValue(raw.live_status_mode, ["off", "charging", "charging_parked"] as const, "charging"),
+    timezone: raw.timezone == null ? null : String(raw.timezone),
     aux_battery_alerts_enabled: raw.aux_battery_alerts_enabled !== false,
     analytics_card_order: Array.isArray(raw.analytics_card_order)
       ? raw.analytics_card_order.filter((item): item is string => typeof item === "string")
@@ -120,6 +123,7 @@ export function mapChargingSession(
     tariff_manual: raw.tariff_manual === true,
     tariff_selected_at: raw.tariff_selected_at ? String(raw.tariff_selected_at) : null,
     price_per_kwh: num(raw.price_per_kwh),
+    tariff_schedule: normalizeTariffSchedule(raw.tariff_schedule),
     energy_overridden: raw.energy_overridden === true,
     energy_corrected_at: raw.energy_corrected_at ? String(raw.energy_corrected_at) : null,
     manual_entry: raw.manual_entry === true,
@@ -168,6 +172,27 @@ export function mapChargingTariffLocation(
     user_provider_id: raw.user_provider_id ? String(raw.user_provider_id) : null,
     price_per_kwh_override:
       raw.price_per_kwh_override != null ? num(raw.price_per_kwh_override) : null,
+    created_at: String(raw.created_at ?? ""),
+    updated_at: String(raw.updated_at ?? ""),
+  };
+}
+
+export function mapUserTariffTimeWindow(
+  raw: Record<string, unknown>,
+): UserTariffTimeWindowRow {
+  return {
+    id: String(raw.id),
+    user_id: String(raw.user_id),
+    user_provider_id: raw.user_provider_id ? String(raw.user_provider_id) : null,
+    tariff_type: enumValue(
+      raw.tariff_type,
+      ["home", "commercial_ac", "fast_dc"] as const,
+      "home",
+    ) as ChargingTariffType,
+    label: raw.label == null ? null : String(raw.label),
+    start_minute: num(raw.start_minute),
+    end_minute: num(raw.end_minute),
+    price_per_kwh: num(raw.price_per_kwh),
     created_at: String(raw.created_at ?? ""),
     updated_at: String(raw.updated_at ?? ""),
   };

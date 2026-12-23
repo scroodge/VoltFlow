@@ -64,3 +64,41 @@ test("keeps open sessions, manual entries, tariff edits and provider amounts sep
     assert.equal(planChargingContinuation(first, { ...next, ...change }, bridge, end), null);
   }
 });
+
+test("merges schedule-priced sessions by schedule identity and re-splits the full interval", () => {
+  const tariff_schedule = {
+    timezone: "UTC",
+    basePricePerKwh: 0.5,
+    windows: [
+      { label: "Night", startMinute: 0, endMinute: 720, pricePerKwh: 0.25 },
+    ],
+  };
+  const scheduledFirst = { ...first, tariff_schedule, price_per_kwh: 0.4 };
+  const scheduledNext = { ...next, tariff_schedule, price_per_kwh: 0.7 };
+  const patch = planChargingContinuation(scheduledFirst, scheduledNext, bridge, end);
+  assert.deepEqual(patch, {
+    current_percent: 90,
+    charged_energy_kwh: 15,
+    estimated_cost: 3.75,
+    price_per_kwh: 0.25,
+    stopped_at: at(3000),
+    status: "stopped",
+    recovery_key: `${at(0)}:${at(3000)}`,
+  });
+  // Scheduling identity, not the stored per-session weighted average, decides compatibility.
+  assert.equal(
+    planChargingContinuation(
+      scheduledFirst,
+      {
+        ...scheduledNext,
+        tariff_schedule: {
+          ...tariff_schedule,
+          windows: [{ label: "Other", startMinute: 0, endMinute: 720, pricePerKwh: 0.3 }],
+        },
+      },
+      bridge,
+      end,
+    ),
+    null,
+  );
+});

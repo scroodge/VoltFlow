@@ -44,6 +44,7 @@ export const queryKeys = {
   pairedDevices: ["bydmate-paired-devices"] as const,
   tariffLocations: ["tariff-locations"] as const,
   userProviders: ["user-providers"] as const,
+  tariffTimeWindows: ["tariff-time-windows"] as const,
   serviceRecords: (carId: string) => ["service-records", carId] as const,
   serviceRecord: (id: string) => ["service-record", id] as const,
   serviceReminders: (carId: string) => ["service-reminders", carId] as const,

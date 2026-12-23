@@ -33,6 +33,8 @@ export type Profile = {
   analytics_card_order?: string[] | null;
   /** Android live lock-screen status pushes (tag-replaced); iOS endpoints are skipped. */
   live_status_mode?: "off" | "charging" | "charging_parked";
+  /** IANA timezone used for user-owned tariff time windows; null = browser detection/fallback. */
+  timezone?: string | null;
   is_premium: boolean;
   premium_until?: string | null;
   created_at: string;
@@ -77,6 +79,9 @@ export type ChargingSessionRow = {
   tariff_manual: boolean;
   tariff_selected_at: string | null;
   price_per_kwh: number;
+  /** Snapshot of the user's tariff time windows + base price + IANA timezone captured
+   *  when the session started (or was recovered). Null means flat price_per_kwh. */
+  tariff_schedule?: SessionTariffSchedule | null;
   energy_overridden: boolean;
   /** Set when charged_energy_kwh/estimated_cost/price_per_kwh were replaced with a
    *  provider-billed correction (see correctChargingSessionEnergy); null otherwise. */
@@ -135,6 +140,56 @@ export type UserProviderRow = {
   is_default: boolean;
   created_at: string;
   updated_at: string;
+};
+
+/** One user-owned local time window for a provider/tariff price schedule.
+ *  Minutes are local minutes-of-day 0–1439; start > end wraps past midnight. */
+export type UserTariffTimeWindowRow = {
+  id: string;
+  user_id: string;
+  /** Null = the profile's custom/default price source. */
+  user_provider_id: string | null;
+  tariff_type: ChargingTariffType;
+  label: string | null;
+  start_minute: number;
+  end_minute: number;
+  price_per_kwh: number;
+  created_at: string;
+  updated_at: string;
+};
+
+export type SessionTariffScheduleWindow = {
+  label: string | null;
+  /** Local minutes-of-day, 0–1439. startMinute > endMinute wraps past midnight. */
+  startMinute: number;
+  endMinute: number;
+  pricePerKwh: number;
+};
+
+/** Immutable per-session snapshot of the tariff time windows active at session start. */
+export type SessionTariffSchedule = {
+  timezone: string;
+  basePricePerKwh: number;
+  windows: SessionTariffScheduleWindow[];
+};
+
+/** One line in a schedule cost split: either a configured window or uncovered base time. */
+export type TariffBreakdownItem = {
+  kind: "base" | "window";
+  label: string | null;
+  startMinute: number | null;
+  endMinute: number | null;
+  pricePerKwh: number;
+  seconds: number;
+  energyKwh: number;
+  cost: number;
+};
+
+export type TariffCostSplit = {
+  totalEnergyKwh: number;
+  totalCost: number;
+  weightedPricePerKwh: number;
+  items: TariffBreakdownItem[];
 };
 
 /** One row per provider-corrected session: the measured efficiency (SOC-delta battery kWh

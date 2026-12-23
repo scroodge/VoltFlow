@@ -19,13 +19,16 @@ import {
 } from "@/components/dev/charging-dev-source-context";
 import { Button } from "@/components/ui/button";
 import {
+  capChargeIntervalEndMs,
   costFromGridEnergy,
   deriveChargingState,
+  deriveSessionProgressFromSoc,
   energyFromGridKwh,
   energyNeededKwh,
   formatDuration,
   projectSocAtTime,
   secondsUntilTargetSoc,
+  splitChargingCostBySchedule,
   type ChargingParams,
   type DerivedChargingState,
 } from "../domain";
@@ -295,12 +298,16 @@ export function ChargingSessionScreen({
         nowMs: now,
       }) ?? deriveChargingState(params, startedAtMs, now);
 
+    const weightedPrice = d.weightedPricePerKwh;
     const { error: upErr } = await supabase
       .from("charging_sessions")
       .update({
         current_percent: d.currentPercent,
         charged_energy_kwh: d.chargedEnergyKwh,
         estimated_cost: d.estimatedCost,
+        ...(session.tariff_schedule && weightedPrice != null
+          ? { price_per_kwh: weightedPrice }
+          : {}),
         status: "stopped",
         stopped_at: new Date().toISOString(),
       })
@@ -316,6 +323,9 @@ export function ChargingSessionScreen({
       current_percent: d.currentPercent,
       charged_energy_kwh: d.chargedEnergyKwh,
       estimated_cost: d.estimatedCost,
+      ...(session.tariff_schedule && weightedPrice != null
+        ? { price_per_kwh: weightedPrice }
+        : {}),
       status: "stopped",
       stopped_at: new Date().toISOString(),
     });
@@ -367,39 +377,19 @@ export function ChargingSessionScreen({
     session.tariff_manual || session.price_per_kwh > 0
       ? session.price_per_kwh
       : defaultPricePerKwh;
-  const displayCurrentCost =
-    effectivePricePerKwh > 0 || session.tariff_manual ? (
-      <CurrencyAmount
-        currency={currency}
-        value={costFromGridEnergy(
-          derived.chargedEnergyKwh,
-          effectivePricePerKwh,
-        )}
-        locale={locale}
-      />
-    ) : (
-      "—"
-    );
-  const displayCostAtFull =
-    effectivePricePerKwh > 0 || session.tariff_manual ? (
-      <CurrencyAmount
-        currency={currency}
-        value={costFromGridEnergy(
-          energyFromGridKwh(
-            energyNeededKwh(
-              session.battery_capacity_kwh,
-              session.start_percent,
-              100,
-            ),
-            session.efficiency_percent,
-          ),
-          effectivePricePerKwh,
-        )}
-        locale={locale}
-      />
-    ) : (
-      "—"
-    );
+  const hasPricing =
+    session.tariff_schedule != null ||
+    effectivePricePerKwh > 0 ||
+    session.tariff_manual;
+  const displayCurrentCost = hasPricing ? (
+    <CurrencyAmount
+      currency={currency}
+      value={derived.estimatedCost}
+      locale={locale}
+    />
+  ) : (
+    "—"
+  );
   const displayFinalCost =
     session.estimated_cost > 0 ? (
       <CurrencyAmount
@@ -448,6 +438,58 @@ export function ChargingSessionScreen({
     secondsToTarget != null && secondsToTarget > 0
       ? nowMs + secondsToTarget * 1000
       : null;
+  const costAtFullValue = (() => {
+    if (!hasPricing) return null;
+    if (session.tariff_schedule && startedAtMs != null) {
+      const endMs =
+        estimatedFinishMs != null && estimatedFinishMs > startedAtMs
+          ? estimatedFinishMs
+          : capChargeIntervalEndMs({
+              startedAtMs,
+              intervalEndMs: nowMs,
+              startPercent: session.start_percent,
+              targetPercent: 100,
+              chargerPowerKw: projectionParams.chargerPowerKw,
+              batteryCapacityKwh: session.battery_capacity_kwh,
+              achievedPercent: derived.currentPercent,
+            });
+      const split = splitChargingCostBySchedule({
+        schedule: session.tariff_schedule,
+        startedAtMs,
+        endedAtMs: Math.max(startedAtMs, endMs),
+        energyKwh: energyFromGridKwh(
+          energyNeededKwh(
+            session.battery_capacity_kwh,
+            session.start_percent,
+            100,
+          ),
+          session.efficiency_percent,
+        ),
+      });
+      return split.totalCost;
+    }
+    return costFromGridEnergy(
+      energyFromGridKwh(
+        energyNeededKwh(
+          session.battery_capacity_kwh,
+          session.start_percent,
+          100,
+        ),
+        session.efficiency_percent,
+      ),
+      effectivePricePerKwh,
+    );
+  })();
+  const displayCostAtFull =
+    costAtFullValue != null ? (
+      <CurrencyAmount
+        currency={currency}
+        value={costAtFullValue}
+        locale={locale}
+      />
+    ) : (
+      "—"
+    );
 
   const localeCode =
     locale === "be" ? "be-BY" : locale === "ru" ? "ru-RU" : "en-US";

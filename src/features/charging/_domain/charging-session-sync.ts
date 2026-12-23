@@ -24,6 +24,8 @@ export function chargingParamsFromSession(row: ChargingSessionRow): ChargingPara
     chargerPowerKw: row.charger_power_kw,
     efficiencyPercent: row.efficiency_percent,
     pricePerKwh: row.price_per_kwh,
+    tariffSchedule: row.tariff_schedule ?? null,
+    startedAtMs: row.started_at ? Date.parse(row.started_at) : null,
   };
 }
 
@@ -87,6 +89,7 @@ export function deriveChargingSessionLiveBundle({
     params,
     latestSoc?.soc ?? null,
     latestSoc ? (nowMs - latestSoc.receivedMs) / 1000 : 0,
+    { nowMs },
   );
   const display = liveChargingState ?? liveCompletionState ?? mathState;
   const liveComplete =

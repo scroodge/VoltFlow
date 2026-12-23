@@ -24,6 +24,7 @@ auth.users (Supabase Auth)
   │
   ├─── charging_tariff_locations  (1:N, per user)
   ├─── user_providers             (1:N, per user)
+  ├─── user_tariff_time_windows   (1:N, per user; optional FK → user_providers)
   │
   ├─── bydmate_live_snapshots     (1:1 per user+vehicle_id)
   ├─── bydmate_telemetry_samples  (1:N per user+vehicle_id)
@@ -83,6 +84,7 @@ Mirror of `auth.users`. Created automatically on signup via trigger.
 | `home_price_per_kwh` | numeric | Tiered tariff — home charger |
 | `commercial_ac_price_per_kwh` | numeric | Tiered tariff — AC public |
 | `fast_dc_price_per_kwh` | numeric | Tiered tariff — DC fast |
+| `timezone` | text | IANA timezone used for tariff time windows (detected from the browser when windows are saved; fallback `Europe/Minsk`) |
 | `bydmate_cloud_api_key` | text unique | API key for telemetry ingest |
 | `vehicle_connected_at` | timestamptz | First accepted telemetry time; used to mark Mate onboarding complete |
 | `telegram_id` | bigint | Telegram user ID (nullable) |
@@ -139,7 +141,8 @@ One row per charge event, live-updated during charging.
 | `battery_capacity_kwh` | numeric | Snapshot at session creation |
 | `charger_power_kw` | numeric | |
 | `efficiency_percent` | numeric | |
-| `price_per_kwh` | numeric | |
+| `price_per_kwh` | numeric | Base price at start; weighted average after a scheduled close |
+| `tariff_schedule` | jsonb | Immutable snapshot `{timezone, basePricePerKwh, windows[]}` used for time-of-day splitting; null = flat price (`20261223120000`) |
 | `charged_energy_kwh` | numeric | Accumulated energy |
 | `estimated_cost` | numeric | |
 | `status` | text | `idle / charging / completed / stopped` |
@@ -226,6 +229,26 @@ table was dropped in the same migration — this is the sole editable provider s
 
 Unique on `(user_id, label)`. Seed prices must match `PROVIDER_TARIFF_PRESETS` in
 `src/lib/charging-tariffs.ts`.
+
+---
+
+### `user_tariff_time_windows`
+User-owned dual-tariff (time-of-day) price windows (`20261223120000`). RLS scoped to
+`auth.uid() = user_id`.
+
+| Column | Type | Notes |
+|---|---|---|
+| `id` | uuid PK | |
+| `user_id` | uuid FK → auth.users | Owner |
+| `user_provider_id` | uuid FK → user_providers | Nullable; null = profile custom/default prices. Cascade on provider delete |
+| `tariff_type` | `charging_tariff_type` | `home / commercial_ac / fast_dc` |
+| `label` | text | Optional label, e.g. "Night" |
+| `start_minute` / `end_minute` | smallint | Local minutes 0–1439; `start > end` wraps past midnight; start ≠ end |
+| `price_per_kwh` | numeric | ≥ 0 |
+| `created_at` / `updated_at` | timestamptz | `updated_at` via trigger |
+
+Windows for one owner + tariff type must not overlap; uncovered minutes use the source's
+base price. Indexed on `(user_id, user_provider_id, tariff_type)`.
 
 ---
 
