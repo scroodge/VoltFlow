@@ -31,6 +31,7 @@ if (args.length === 1 && args[0] === "--list") {
   const result = spawnSync(process.execPath, [
     "--disable-warning=MODULE_TYPELESS_PACKAGE_JSON",
     "--experimental-strip-types",
+    "--experimental-test-module-mocks",
     "--test",
     ...args,
     ...files,
