@@ -1,6 +1,7 @@
 "use client";
 
 import { useId, useMemo, useRef, useState } from "react";
+import { MAX_MAP_ZOOM, MIN_MAP_ZOOM, stepRouteMapZoom, type MapPan } from "./route-map-viewport";
 import type { ReactNode } from "react";
 import { MapPin, Maximize2, Minimize2, Minus, Plus } from "lucide-react";
 
@@ -36,7 +37,6 @@ type MapTile = {
   y: number;
 };
 
-type MapPan = { x: number; y: number };
 type RouteLayer = "route" | "power" | "speed" | "soc";
 
 const MAX_ROUTE_POINTS = 2000;
@@ -47,8 +47,6 @@ const ROUTE_MAP_PAD_Y = 12;
 const ROUTE_MAP_INNER_WIDTH = MAP_VIEW_WIDTH - ROUTE_MAP_PAD_X * 2;
 const ROUTE_MAP_INNER_HEIGHT = MAP_VIEW_HEIGHT - ROUTE_MAP_PAD_Y * 2;
 const MAP_TILE_SIZE = 256;
-const MAX_MAP_ZOOM = 19;
-const MIN_MAP_ZOOM = 2;
 const DEFAULT_MAP_ZOOM = 15;
 const WEB_MERCATOR_MAX_LAT = 85.05112878;
 const ROUTE_LINE_COLOR = "#1e40af";
@@ -268,18 +266,25 @@ function chooseRouteZoom(route: ReturnType<typeof prepareRoute>) {
   return MIN_MAP_ZOOM;
 }
 
-function stepRouteMapZoom(baseZoom: number, zoomOffset: number, pan: MapPan, delta: number) {
-  const minOffset = MIN_MAP_ZOOM - baseZoom;
-  const maxOffset = MAX_MAP_ZOOM - baseZoom;
-  const nextOffset = Math.max(minOffset, Math.min(maxOffset, zoomOffset + delta));
-  if (nextOffset === zoomOffset) {
-    return { zoomOffset, pan };
-  }
-
-  const scale = 2 ** (nextOffset - zoomOffset);
+// Zoom and pan are one atomic viewport; functional updates compose during rapid
+// gestures and never write a ref or schedule another state update during render.
+function useRouteViewport(baseZoom: number) {
+  const [viewport, setViewport] = useState({ zoomOffset: 0, pan: { x: 0, y: 0 } });
+  const zoomBy = (delta: number) => {
+    setViewport((current) => stepRouteMapZoom(baseZoom, current.zoomOffset, current.pan, delta));
+  };
+  const setPan = (next: MapPan | ((current: MapPan) => MapPan)) => {
+    setViewport((current) => ({
+      ...current,
+      pan: typeof next === "function" ? next(current.pan) : next,
+    }));
+  };
   return {
-    zoomOffset: nextOffset,
-    pan: { x: pan.x * scale, y: pan.y * scale },
+    ...viewport,
+    setPan,
+    zoomIn: () => zoomBy(1),
+    zoomOut: () => zoomBy(-1),
+    resetView: () => setViewport({ zoomOffset: 0, pan: { x: 0, y: 0 } }),
   };
 }
 
@@ -646,28 +651,10 @@ export function RouteMap({
   const start = route.start;
   const end = route.end;
   const baseZoom = useMemo(() => chooseRouteZoom(route), [route]);
-  const [zoomOffset, setZoomOffset] = useState(0);
-  const [pan, setPan] = useState<MapPan>({ x: 0, y: 0 });
-  const panRef = useRef(pan);
-  panRef.current = pan;
+  const { zoomOffset, pan, setPan, zoomIn, zoomOut, resetView } = useRouteViewport(baseZoom);
   const [isFullscreenOpen, setIsFullscreenOpen] = useState(false);
   const [selectedLayer, setSelectedLayer] = useState<RouteLayer>("route");
 
-  const zoomBy = (delta: number) => {
-    setZoomOffset((offset) => {
-      const next = stepRouteMapZoom(baseZoom, offset, panRef.current, delta);
-      if (next.zoomOffset !== offset) {
-        setPan(next.pan);
-      }
-      return next.zoomOffset;
-    });
-  };
-  const zoomIn = () => zoomBy(1);
-  const zoomOut = () => zoomBy(-1);
-  const resetView = () => {
-    setZoomOffset(0);
-    setPan({ x: 0, y: 0 });
-  };
   const mapDialogTitleKey =
     headingMode === "lastSeen" ? ("vehicle.location.lastSeen" as TranslationKey) : ("vehicle.route.dialogTitle" as TranslationKey);
 
@@ -787,10 +774,7 @@ export function RouteMapPreview({
   const tx = t as Translator;
   const route = useMemo(() => prepareRouteFromTrack(trackPoints), [trackPoints]);
   const baseZoom = useMemo(() => chooseRouteZoom(route), [route]);
-  const [zoomOffset, setZoomOffset] = useState(0);
-  const [pan, setPan] = useState<MapPan>({ x: 0, y: 0 });
-  const panRef = useRef(pan);
-  panRef.current = pan;
+  const { zoomOffset, pan, setPan, zoomIn, zoomOut, resetView } = useRouteViewport(baseZoom);
   const [selectedLayer, setSelectedLayer] = useState<RouteLayer>("route");
   const [isFullscreenOpen, setIsFullscreenOpen] = useState(false);
   const displayable = useMemo(
@@ -800,21 +784,6 @@ export function RouteMapPreview({
 
   if (!displayable || route.totalPoints < 2) return null;
 
-  const zoomBy = (delta: number) => {
-    setZoomOffset((offset) => {
-      const next = stepRouteMapZoom(baseZoom, offset, panRef.current, delta);
-      if (next.zoomOffset !== offset) {
-        setPan(next.pan);
-      }
-      return next.zoomOffset;
-    });
-  };
-  const zoomIn = () => zoomBy(1);
-  const zoomOut = () => zoomBy(-1);
-  const resetView = () => {
-    setZoomOffset(0);
-    setPan({ x: 0, y: 0 });
-  };
 
   const canvasProps = {
     route,
@@ -1220,10 +1189,7 @@ export function LiveLocationMap({
     [deviceTimeMs, location, telemetry],
   );
   const baseZoom = useMemo(() => chooseRouteZoom(route), [route]);
-  const [zoomOffset, setZoomOffset] = useState(0);
-  const [pan, setPan] = useState<MapPan>({ x: 0, y: 0 });
-  const panRef = useRef(pan);
-  panRef.current = pan;
+  const { zoomOffset, pan, setPan, zoomIn, zoomOut, resetView } = useRouteViewport(baseZoom);
   const [selectedLayer, setSelectedLayer] = useState<RouteLayer>("route");
   const [isFullscreenOpen, setIsFullscreenOpen] = useState(false);
   const lat = validNumber(location.lat);
@@ -1231,21 +1197,6 @@ export function LiveLocationMap({
 
   if (route.totalPoints === 0 || lat == null || lon == null) return null;
 
-  const zoomBy = (delta: number) => {
-    setZoomOffset((offset) => {
-      const next = stepRouteMapZoom(baseZoom, offset, panRef.current, delta);
-      if (next.zoomOffset !== offset) {
-        setPan(next.pan);
-      }
-      return next.zoomOffset;
-    });
-  };
-  const zoomIn = () => zoomBy(1);
-  const zoomOut = () => zoomBy(-1);
-  const resetView = () => {
-    setZoomOffset(0);
-    setPan({ x: 0, y: 0 });
-  };
 
   const canvasProps = {
     route,

@@ -22,24 +22,36 @@ export function ClusterBackgroundsSettings() {
   const [error, setError] = useState<string | null>(null);
   const [uploading, setUploading] = useState(false);
 
-  const load = useCallback(async () => {
-    setError(null);
-    const response = await fetch("/api/cluster-backgrounds", { credentials: "include" });
-    const payload = (await response.json()) as {
-      ok?: boolean;
-      backgrounds?: BackgroundRow[];
-      error?: string;
-    };
-    if (!response.ok || !payload.ok) {
-      setError(payload.error ?? (t("settings.clusterBg.loadError") as string));
-      setRows([]);
-      return;
-    }
-    setRows(payload.backgrounds ?? []);
-  }, [t]);
+  const load = useCallback((signal?: AbortSignal) =>
+    fetch("/api/cluster-backgrounds", { credentials: "include", signal })
+      .then(async (response) => ({
+        response,
+        payload: (await response.json()) as {
+          ok?: boolean;
+          backgrounds?: BackgroundRow[];
+          error?: string;
+        },
+      }))
+      .then(({ response, payload }) => {
+        if (signal?.aborted) return;
+        if (!response.ok || !payload.ok) {
+          setError(payload.error ?? (t("settings.clusterBg.loadError") as string));
+          setRows([]);
+          return;
+        }
+        setError(null);
+        setRows(payload.backgrounds ?? []);
+      })
+      .catch(() => {
+        if (signal?.aborted) return;
+        setError(t("settings.clusterBg.loadError") as string);
+        setRows([]);
+      }), [t]);
 
   useEffect(() => {
-    void load();
+    const controller = new AbortController();
+    void load(controller.signal);
+    return () => controller.abort();
   }, [load]);
 
   async function onUpload(file: File | null) {

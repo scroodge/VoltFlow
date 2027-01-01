@@ -364,3 +364,43 @@ test("schedule equality compares windows/base/timezone and ignores stored averag
     false,
   );
 });
+
+test("a repeated DST hour prices both occurrences of a local tariff window", () => {
+  const split = splitChargingCostBySchedule({
+    schedule: { timezone: "Europe/Berlin", basePricePerKwh: 0.5,
+      windows: [{ label: "Night", startMinute: 135, endMinute: 165, pricePerKwh: 0.1 }] },
+    startedAtMs: Date.parse("2026-10-25T00:00:00Z"),
+    endedAtMs: Date.parse("2026-10-25T02:00:00Z"),
+    energyKwh: 12,
+  });
+  assertClose(split.totalEnergyKwh, 12);
+  assertClose(split.totalCost, 3.6);
+  assertClose(split.items.find((item) => item.kind === "window").seconds, 3600);
+});
+
+test("a spring DST jump starts the remaining portion of a tariff window at the jump", () => {
+  const split = splitChargingCostBySchedule({
+    schedule: { timezone: "Europe/Berlin", basePricePerKwh: 0.5,
+      windows: [{ label: "Night", startMinute: 135, endMinute: 195, pricePerKwh: 0.1 }] },
+    startedAtMs: Date.parse("2026-03-29T00:00:00Z"),
+    endedAtMs: Date.parse("2026-03-29T02:00:00Z"),
+    energyKwh: 12,
+  });
+  assertClose(split.totalEnergyKwh, 12);
+  assertClose(split.totalCost, 5.4);
+  assertClose(split.items.find((item) => item.kind === "window").seconds, 900);
+});
+
+test("DST offset changes need not be a whole hour (Lord Howe)", () => {
+  const split = splitChargingCostBySchedule({
+    schedule: { timezone: "Australia/Lord_Howe", basePricePerKwh: 0.5,
+      windows: [{ label: "Night", startMinute: 100, endMinute: 110, pricePerKwh: 0.1 }] },
+    // 01:30–02:00 repeats on the April fall-back by 30 minutes.
+    startedAtMs: Date.parse("2026-04-04T14:30:00Z"),
+    endedAtMs: Date.parse("2026-04-04T15:30:00Z"),
+    energyKwh: 6,
+  });
+  assertClose(split.totalEnergyKwh, 6);
+  assertClose(split.totalCost, 2.2);
+  assertClose(split.items.find((item) => item.kind === "window").seconds, 1200);
+});

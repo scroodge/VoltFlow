@@ -1784,7 +1784,11 @@ function DoorStatusCard({
   );
 }
 
-function CameraSnapshotCard({
+function CameraSnapshotCard({ vehicleId, enabled }: { vehicleId: string; enabled: boolean }) {
+  return <CameraSnapshotCardForVehicle key={vehicleId} vehicleId={vehicleId} enabled={enabled} />;
+}
+
+function CameraSnapshotCardForVehicle({
   vehicleId,
   enabled,
 }: {
@@ -1796,7 +1800,11 @@ function CameraSnapshotCard({
   const latest = commands.find((command) => command.type === "camera_snapshot") ?? null;
   const [imageUrl, setImageUrl] = useState<string | null>(null);
   const [capturedAt, setCapturedAt] = useState<string | null>(null);
-  const [snapshotError, setSnapshotError] = useState<string | null>(null);
+  const [failedSnapshot, setFailedSnapshot] = useState<{ vehicleId: string; commandId: string } | null>(null);
+  const snapshotError = latest?.status === "done"
+    && failedSnapshot?.vehicleId === vehicleId
+    && failedSnapshot.commandId === latest.id
+    ? "Не удалось загрузить снимок" : null;
   const [previewOpen, setPreviewOpen] = useState(false);
   const snapshotInFlight = sendCommand.isPending || latest?.status === "pending" || latest?.status === "sent";
   const { t } = useTranslation();
@@ -1805,18 +1813,20 @@ function CameraSnapshotCard({
   useEffect(() => {
     if (latest?.status !== "done") return;
     let cancelled = false;
-    setSnapshotError(null);
     void devFetch(`/api/vehicle/camera-snapshots?vehicle_id=${encodeURIComponent(vehicleId)}`)
       .then(async (response) => ({ response, payload: await response.json() as { snapshot?: { image_url?: string; captured_at?: string } | null } }))
       .then(({ response, payload }) => {
         if (!response.ok) throw new Error("snapshot_lookup_failed");
-        if (!cancelled && response.ok && payload.snapshot?.image_url) {
-          setImageUrl(payload.snapshot.image_url);
-          setCapturedAt(payload.snapshot.captured_at ?? null);
+        if (!cancelled) {
+          setFailedSnapshot(null);
+          if (payload.snapshot?.image_url) {
+            setImageUrl(payload.snapshot.image_url);
+            setCapturedAt(payload.snapshot.captured_at ?? null);
+          }
         }
       })
       .catch(() => {
-        if (!cancelled) setSnapshotError("Не удалось загрузить снимок");
+        if (!cancelled) setFailedSnapshot({ vehicleId, commandId: latest.id });
       });
     return () => { cancelled = true; };
   }, [latest?.id, latest?.status, vehicleId]);

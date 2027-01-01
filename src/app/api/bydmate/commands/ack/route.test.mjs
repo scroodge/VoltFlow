@@ -1,40 +1,71 @@
 import assert from "node:assert/strict";
-import test, { mock } from "node:test";
+import test from "node:test";
+import { registerHooks } from "node:module";
 
-import * as serviceModule from "../../../../../lib/supabase/service.ts";
-import * as authModule from "../../../../../lib/voltflowmate/api-auth.ts";
-import * as identityModule from "../../../../../lib/voltflowmate/vehicle-identity.ts";
-
-import { POST } from "./route.ts";
-
-test("ACK endpoint sequential vs concurrent performance comparison", async () => {
+// Next resolves @/ paths at build time; Node's isolated test runner does not.
+// Register only the application alias in this test file, before loading route.ts.
+const source = new URL("../../../../../", import.meta.url);
+const hooks = registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (specifier.startsWith("@/")) {
+      return nextResolve(new URL(`${specifier.slice(2)}.ts`, source).href, context);
+    }
+    return nextResolve(specifier, context);
+  },
+});
+test("ACK endpoint updates commands concurrently and scopes every write", async (t) => {
+  t.after(() => hooks.deregister());
+  let inFlight = 0;
+  let maxInFlight = 0;
   const mockSupabase = {
     from: (table) => {
       assert.equal(table, "vehicle_commands");
       return {
         update: (updatePayload) => {
+          assert.ok(["done", "failed"].includes(updatePayload.status));
+          assert.ok(Number.isFinite(Date.parse(updatePayload.executed_at)));
+          assert.match(updatePayload.result.detail, /^res-/);
           return {
-            eq: (field1, val1) => ({
-              eq: (field2, val2) => ({
-                in: (field3, val3) => {
-                  // Simulate 50ms network latency per database query
-                  return new Promise((resolve) => {
-                    setTimeout(() => resolve({ error: null }), 50);
-                  });
-                },
-              }),
-            }),
+            eq: (field1, val1) => {
+              assert.equal(field1, "id");
+              assert.match(val1, /^cmd-/);
+              return { eq: (field2, val2) => {
+                assert.equal(field2, "user_id");
+                assert.equal(val2, "user-123");
+                return { eq: (field3, val3) => {
+                  assert.equal(field3, "vehicle_id");
+                  assert.equal(val3, "vehicle-456");
+                  return { in: (field4, val4) => {
+                    assert.equal(field4, "status");
+                    assert.deepEqual(val4, ["pending", "sent"]);
+                    inFlight++;
+                    maxInFlight = Math.max(maxInFlight, inFlight);
+                    return new Promise((resolve) => {
+                      setImmediate(() => {
+                        inFlight--;
+                        resolve({ error: null });
+                      });
+                    });
+                  } };
+                } };
+              } };
+            },
           };
         },
       };
     },
   };
 
-  mock.method(serviceModule, "createServiceClient", () => mockSupabase);
-  mock.method(authModule, "resolveVoltflowMateApiKeyProfile", async () => ({
-    id: "user-123",
-  }));
-  mock.method(identityModule, "resolveVehicleKey", async () => "vehicle-456");
+  t.mock.module(new URL("lib/supabase/service.ts", source).href, {
+    namedExports: { createServiceClient: () => mockSupabase },
+  });
+  t.mock.module(new URL("lib/voltflowmate/api-auth.ts", source).href, {
+    namedExports: { resolveVoltflowMateApiKeyProfile: async () => ({ id: "user-123" }) },
+  });
+  t.mock.module(new URL("lib/voltflowmate/vehicle-identity.ts", source).href, {
+    namedExports: { resolveVehicleKey: async () => "vehicle-456" },
+  });
+  const { POST } = await import("./route.ts");
 
   const body = {
     acks: Array.from({ length: 10 }, (_, i) => ({
@@ -54,17 +85,13 @@ test("ACK endpoint sequential vs concurrent performance comparison", async () =>
     body: JSON.stringify(body),
   });
 
-  const startTime = Date.now();
   const res = await POST(req);
-  const duration = Date.now() - startTime;
 
   assert.equal(res.status, 200);
   const data = await res.json();
   assert.equal(data.ok, true);
   assert.equal(data.updated, 10);
 
-  // 10 sequential items with 50ms delay each would take > 500ms.
-  // With Promise.all concurrent updates, it takes ~50-100ms.
-  assert.ok(duration < 250, `Expected duration < 250ms, got ${duration}ms`);
-  console.log(`[BENCHMARK] Concurrent ACK processing duration for 10 items: ${duration}ms`);
+  // Check concurrency itself instead of relying on the machine's wall clock.
+  assert.equal(maxInFlight, 10);
 });
