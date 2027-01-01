@@ -321,27 +321,36 @@ function timezoneOffsetMsAt(utcMs: number, timezone: string): number {
   return asUtc - Math.floor(utcMs / 1000) * 1000;
 }
 
-/** Convert a local civil day + minute-of-day in `timezone` to an absolute UTC instant. */
-function localWallTimeToUtcMs(
-  dayIndex: number,
-  minuteOfDay: number,
-  timezone: string,
-): number {
-  const date = new Date(dayIndex * 86_400_000);
-  const target = Date.UTC(
-    date.getUTCFullYear(),
-    date.getUTCMonth(),
-    date.getUTCDate(),
-    Math.floor(minuteOfDay / 60),
-    minuteOfDay % 60,
-  );
-  const offsetGuess = timezoneOffsetMsAt(target, timezone);
-  let result = target - offsetGuess;
-  const actualOffset = timezoneOffsetMsAt(result, timezone);
-  if (actualOffset !== offsetGuess) result = target - actualOffset;
-  const verifyOffset = timezoneOffsetMsAt(result, timezone);
-  if (verifyOffset !== actualOffset) result = target - verifyOffset;
-  return result;
+/** Partition the absolute interval at timezone-offset transitions. IANA
+ * timezone changes are separated by much more than the six-hour probe step;
+ * binary search locates each change without assuming a one-hour DST shift.
+ */
+function timezoneOffsetSegments(start: number, end: number, timezone: string) {
+  const segments: { start: number; end: number; offset: number }[] = [];
+  const probeStep = 6 * 3_600_000;
+  let segmentStart = start;
+  let offset = timezoneOffsetMsAt(start, timezone);
+  let cursor = start;
+  while (cursor < end) {
+    const probe = Math.min(end, cursor + probeStep);
+    const nextOffset = timezoneOffsetMsAt(probe, timezone);
+    if (nextOffset !== offset) {
+      let low = cursor;
+      let high = probe;
+      // Intl exposes whole-second offsets; locate the first changed instant.
+      while (high - low > 1) {
+        const middle = Math.floor((low + high) / 2);
+        if (timezoneOffsetMsAt(middle, timezone) === offset) low = middle;
+        else high = middle;
+      }
+      segments.push({ start: segmentStart, end: high, offset });
+      segmentStart = high;
+      offset = nextOffset;
+    }
+    cursor = probe;
+  }
+  if (segmentStart < end) segments.push({ start: segmentStart, end, offset });
+  return segments;
 }
 
 type PricePoint = {
@@ -488,13 +497,21 @@ export function splitChargingCostBySchedule({
     boundaryMinutes.add(window.startMinute);
     boundaryMinutes.add(window.endMinute);
   }
-  const startDay = localDayIndexAt(startedAtMs, timezone);
-  const endDay = localDayIndexAt(endedAtMs, timezone);
-  for (let day = startDay; day <= endDay; day++) {
-    for (const minute of boundaryMinutes) {
-      const boundaryMs = localWallTimeToUtcMs(day, minute, timezone);
-      if (boundaryMs > startedAtMs && boundaryMs < endedAtMs) {
-        boundaries.add(boundaryMs);
+  // Enumerate each local boundary within every constant-offset segment.
+  // Repeated wall times have two UTC instants; nonexistent times have none.
+  // Offset transitions themselves are boundaries because a local price can
+  // change when the clock jumps even without crossing a configured endpoint.
+  for (const segment of timezoneOffsetSegments(startedAtMs, endedAtMs, timezone)) {
+    boundaries.add(segment.start);
+    boundaries.add(segment.end);
+    const startDay = Math.floor((segment.start + segment.offset) / 86_400_000);
+    const endDay = Math.floor((segment.end + segment.offset) / 86_400_000);
+    for (let day = startDay; day <= endDay; day++) {
+      for (const minute of boundaryMinutes) {
+        const boundaryMs = day * 86_400_000 + minute * 60_000 - segment.offset;
+        if (boundaryMs > segment.start && boundaryMs < segment.end) {
+          boundaries.add(boundaryMs);
+        }
       }
     }
   }
