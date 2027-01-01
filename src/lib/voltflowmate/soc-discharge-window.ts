@@ -26,6 +26,11 @@ function finiteNumber(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
 
+function validSoc(value: unknown): number | null {
+  const soc = finiteNumber(value);
+  return soc != null && soc >= 0 && soc <= 100 ? soc : null;
+}
+
 /**
  * Measures real battery SOC spent across the newest trips covering ~[windowKm] km:
  *   totalSocDelta = drivingSocDelta + parkedSocDelta
@@ -38,7 +43,7 @@ function finiteNumber(value: unknown): number | null {
  * - Charging between trips produces a negative gap (`older.soc_end - newer.soc_start < 0`)
  *   and is ignored automatically.
  * - Gaps above {@link MAX_PLAUSIBLE_PARKED_SOC_GAP_PERCENT} or spanning an intervening
- *   SOC-less drive (e.g. an offline `byd_energydata` orphan) are skipped so missing
+ *   excluded drive (e.g. an offline `byd_energydata` orphan) are skipped so missing
  *   driving telemetry is never counted as parked drain.
  */
 export function measureSocDischargeWindow(
@@ -60,11 +65,11 @@ export function measureSocDischargeWindow(
   for (let i = 0; i < trips.length && distanceKm < windowKm; i += 1) {
     const trip = trips[i];
     const distance = finiteNumber(trip.distance_km);
-    const socStart = finiteNumber(trip.soc_start);
+    const socStart = validSoc(trip.soc_start);
     const isOpenCurrent = i === 0 && trip.ended_at == null;
     const socEnd = isOpenCurrent
-      ? (finiteNumber(liveSoc) ?? finiteNumber(trip.soc_end))
-      : finiteNumber(trip.soc_end);
+      ? (validSoc(liveSoc) ?? validSoc(trip.soc_end))
+      : validSoc(trip.soc_end);
     const drivingDelta =
       socStart != null && socEnd != null ? socStart - socEnd : null;
 
@@ -101,7 +106,7 @@ export function measureSocDischargeWindow(
   const hasDrivingBeforeFirst = trips
     .slice(0, first.index)
     .some((trip) => (finiteNumber(trip.distance_km) ?? 0) > 0);
-  const validLiveSoc = finiteNumber(liveSoc);
+  const validLiveSoc = validSoc(liveSoc);
   if (
     !hasDrivingBeforeFirst &&
     trips[first.index].ended_at != null &&
@@ -118,20 +123,13 @@ export function measureSocDischargeWindow(
     const newer = included[m];
     const older = included[m + 1];
 
-    let hasSoclessDrivingBetween = false;
-    for (let k = newer.index + 1; k < older.index; k += 1) {
-      const between = trips[k];
-      const betweenDist = finiteNumber(between.distance_km);
-      if (
-        betweenDist != null &&
-        betweenDist > 0 &&
-        finiteNumber(between.soc_end) == null
-      ) {
-        hasSoclessDrivingBetween = true;
-        break;
-      }
-    }
-    if (hasSoclessDrivingBetween) continue;
+    // An intervening positive-distance drive was excluded from the measured
+    // window. Its net SOC may be unknown (or zero), so the entire surrounding
+    // gap cannot be attributed to parking.
+    const hasDrivingBetween = trips
+      .slice(newer.index + 1, older.index)
+      .some((trip) => (finiteNumber(trip.distance_km) ?? 0) > 0);
+    if (hasDrivingBetween) continue;
 
     const gap = older.socEnd - newer.socStart;
     if (gap > 0 && gap <= MAX_PLAUSIBLE_PARKED_SOC_GAP_PERCENT) {
