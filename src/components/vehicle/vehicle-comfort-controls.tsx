@@ -24,6 +24,7 @@ import {
   CardTitle,
 } from "@/components/ui/card";
 import { useVoltflowMateLiveQuery } from "@/hooks/use-voltflowmate-live-query";
+import { useTickingClock } from "@/hooks/use-ticking-clock";
 import {
   useSendVehicleCommand,
   useVehicleCommandsQuery,
@@ -362,13 +363,14 @@ export function VehicleComfortControls({
   }, [liveRows, vehicleId]);
 
   const aux = readAuxVoltage(snapshot);
+  const nowMs = useTickingClock(Boolean(vehicleId && snapshot && !relaxGuards));
 
   const allowed = relaxGuards || isControlAllowed(snapshot);
   const remoteReady = relaxGuards || isRemoteReady(snapshot);
   const stale =
     !relaxGuards &&
     snapshot != null &&
-    Date.now() - new Date(snapshot.received_at).getTime() >
+    nowMs - new Date(snapshot.received_at).getTime() >
       VEHICLE_CONTROL_STALE_MS;
   const lowAux =
     !relaxGuards && aux != null && aux > 0 && aux < VEHICLE_CONTROL_LOW_AUX_V;

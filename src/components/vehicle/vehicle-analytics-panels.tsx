@@ -7,6 +7,7 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
   type ReactNode,
 } from "react";
 import { useQuery } from "@tanstack/react-query";
@@ -287,6 +288,14 @@ function isoWeeksInYear(year: number) {
   return match ? Number(match[2]) : 52;
 }
 
+function subscribeToBrowserCapability() { return () => {}; }
+
+function browserSupportsWeekInput() {
+  const input = document.createElement("input");
+  input.setAttribute("type", "week");
+  return input.type === "week";
+}
+
 function AnalyticsRangeAnchorPicker({
   range,
   anchorDate,
@@ -298,7 +307,11 @@ function AnalyticsRangeAnchorPicker({
   onAnchorDateChange: (value: string) => void;
   tx: Translator;
 }) {
-  const [supportsWeekInput, setSupportsWeekInput] = useState(true);
+  const supportsWeekInput = useSyncExternalStore(
+    subscribeToBrowserCapability,
+    browserSupportsWeekInput,
+    () => true,
+  );
   const monthYear = anchorDate
     ? Number(anchorDate.slice(0, 4))
     : new Date().getUTCFullYear();
@@ -328,12 +341,6 @@ function AnalyticsRangeAnchorPicker({
     ? Number(quarterMatch[1])
     : new Date().getUTCFullYear();
   const quarterNum = quarterMatch ? Number(quarterMatch[2]) : 1;
-
-  useEffect(() => {
-    const input = document.createElement("input");
-    input.setAttribute("type", "week");
-    setSupportsWeekInput(input.type === "week");
-  }, []);
 
   const labelKey =
     range === "week"
@@ -537,12 +544,15 @@ export function VehicleAnalyticsPanels({
     ),
   );
 
-  useEffect(() => {
-    if (initialRange == null && initialDate == null) return;
-    const range = parseAnalyticsRange(initialRange);
-    setHistoryRange(range);
-    setAnchorDate(parseInitialAnchorDate(range, initialDate));
-  }, [initialRange, initialDate]);
+  const [previousInitial, setPreviousInitial] = useState({ initialRange, initialDate });
+  if (previousInitial.initialRange !== initialRange || previousInitial.initialDate !== initialDate) {
+    setPreviousInitial({ initialRange, initialDate });
+    if (initialRange != null || initialDate != null) {
+      const range = parseAnalyticsRange(initialRange);
+      setHistoryRange(range);
+      setAnchorDate(parseInitialAnchorDate(range, initialDate));
+    }
+  }
 
   const notifyState = useCallback(
     (range: TelemetryHistoryRange, date: string) => {
@@ -920,7 +930,9 @@ export function VehicleAnalyticsPanels({
   const latestSohPercent = latestSohReading?.telemetry.soh_percent ?? null;
 
   const exportBase = `/api/vehicle/export?format=csv&vehicle_id=${encodeURIComponent(vehicleId)}&from=${telemetryWindow.from}&to=${telemetryWindow.to}`;
-  const exportUrl = isDevAppRoute() ? withDevApiParams(exportBase) : exportBase;
+  // The dev prefix is browser-only, and must not differ during hydration.
+  const devRoute = useSyncExternalStore(subscribeToBrowserCapability, isDevAppRoute, () => false);
+  const exportUrl = devRoute ? withDevApiParams(exportBase) : exportBase;
 
   const historySubtitle =
     historyRange === "day"

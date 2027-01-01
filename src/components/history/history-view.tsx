@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
 import type { ReactNode } from "react";
 import dynamic from "next/dynamic";
 import Link from "next/link";
@@ -700,14 +700,12 @@ function ChargingTab({
     return set;
   }, [sessions]);
 
-  useEffect(() => {
-    if (sessions.length === 0) return;
-    const hasOnSelected = sessions.some(
-      (s) => s.started_at && (!selectedDate || localDateKey(s.started_at) === selectedDate),
-    );
-    if (hasOnSelected) return;
-    setSelectedDate(pickInitialChargingDate(sessions));
-  }, [sessions, selectedDate]);
+  if (sessions.length > 0 && !sessions.some(
+    (session) => session.started_at && (!selectedDate || localDateKey(session.started_at) === selectedDate),
+  )) {
+    const next = pickInitialChargingDate(sessions);
+    if (next !== selectedDate) setSelectedDate(next);
+  }
 
   const filteredSessions = useMemo(() => {
     if (!selectedDate) return sessions;
@@ -1003,13 +1001,12 @@ function TripsTab({ vehicleId }: { vehicleId: string | null }) {
     return set;
   }, [monthDateList, latestTrips]);
 
-  useEffect(() => {
-    if (!selectedDate) return;
-    if (monthDateList.includes(selectedDate)) return;
-    if (latestTrips.some((t) => localDateKey(t.started_at) === selectedDate)) return;
-    if (latestTrips.length === 0) return;
-    setSelectedDate(pickInitialTripDate(latestTrips));
-  }, [latestTrips, selectedDate, monthDateList]);
+  if (selectedDate && latestTrips.length > 0
+    && !monthDateList.includes(selectedDate)
+    && !latestTrips.some((trip) => localDateKey(trip.started_at) === selectedDate)) {
+    const next = pickInitialTripDate(latestTrips);
+    if (next !== selectedDate) setSelectedDate(next);
+  }
 
   const filteredTrips = useMemo(() => {
     if (selectedDate) return dayTrips;
@@ -1196,6 +1193,12 @@ export function HistoryView() {
   const appPath = useAppPath();
   const initialTab = parseHistoryTab(searchParams.get("tab"));
   const [tab, setTab] = useState<HistoryTab>(initialTab);
+  const searchKey = searchParams.toString();
+  const [previousSearchKey, setPreviousSearchKey] = useState(searchKey);
+  if (previousSearchKey !== searchKey) {
+    setPreviousSearchKey(searchKey);
+    setTab(initialTab);
+  }
   const { t } = useTranslation();
   const tx = t as HistoryTranslator;
   useVoltflowMateTripRealtimeInvalidation();
@@ -1215,10 +1218,6 @@ export function HistoryView() {
     if (tripVehicleId) return tripVehicleId;
     return trips[0]?.vehicle_id ?? null;
   }, [tripVehicleId, trips]);
-
-  useEffect(() => {
-    setTab(parseHistoryTab(searchParams.get("tab")));
-  }, [searchParams]);
 
   const analyticsRange = parseAnalyticsRange(searchParams.get("range"));
   const analyticsDate =

@@ -1024,14 +1024,14 @@ export function DashboardView({
   );
   const setParkEstimatePrefs = useAppPreferences((s) => s.setParkEstimate);
 
-  const [estimateTariffType, setEstimateTariffType] =
+  const [manualEstimateTariffType, setEstimateTariffType] =
     useState<ChargingTariffType>(savedEstimateTariffType ?? "home");
-  const [estimateProviderType, setEstimateProviderType] =
+  const [manualEstimateProviderType, setEstimateProviderType] =
     useState<ChargingProviderType>(savedEstimateProviderType ?? "home");
   const [estimateUserProviderId, setEstimateUserProviderId] = useState<
     string | null
   >(savedEstimateUserProviderId);
-  const [estimatePowerKw, setEstimatePowerKw] = useState(
+  const [manualEstimatePowerKw, setEstimatePowerKw] = useState(
     savedEstimatePowerKw ??
       String(
         defaultEstimatePowerKw("home", selectedCar?.default_charger_power_kw),
@@ -1279,35 +1279,14 @@ export function DashboardView({
     [estimateLocation, tariffLocations],
   );
 
-  useEffect(() => {
-    const matchedPreset = estimateTariffLocationMatch?.preset;
-    const nextTariffType = matchedPreset?.tariff_type ?? "home";
-    const nextProviderType = matchedPreset?.provider_type ?? "home";
-
-    if (!estimateTariffTouched) {
-      setEstimateTariffType(nextTariffType);
-    }
-    if (!estimateProviderTouched) {
-      setEstimateProviderType(nextProviderType);
-    }
-    if (!estimatePowerTouched) {
-      setEstimatePowerKw(
-        String(
-          defaultEstimatePowerKw(
-            nextTariffType,
-            selectedCar?.default_charger_power_kw,
-          ),
-        ),
-      );
-    }
-  }, [
-    estimatePowerTouched,
-    estimateProviderTouched,
-    estimateTariffLocationMatch?.preset?.provider_type,
-    estimateTariffLocationMatch?.preset?.tariff_type,
-    estimateTariffTouched,
-    selectedCar?.default_charger_power_kw,
-  ]);
+  // Automatic defaults follow the current location until that field is edited.
+  const matchedTariffType = estimateTariffLocationMatch?.preset?.tariff_type ?? "home";
+  const matchedProviderType = estimateTariffLocationMatch?.preset?.provider_type ?? "home";
+  const estimateTariffType = estimateTariffTouched ? manualEstimateTariffType : matchedTariffType;
+  const estimateProviderType = estimateProviderTouched ? manualEstimateProviderType : matchedProviderType;
+  const estimatePowerKw = estimatePowerTouched
+    ? manualEstimatePowerKw
+    : String(defaultEstimatePowerKw(matchedTariffType, selectedCar?.default_charger_power_kw));
 
   const activeChargingStats = useMemo(() => {
     if (!activeSession || !liveActive) return null;

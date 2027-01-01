@@ -1,16 +1,32 @@
 "use client";
 
 import { ArrowUpCircle, X } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useSyncExternalStore } from "react";
 
 import { useMateReleaseQuery } from "@/hooks/use-mate-release-query";
 import { useTranslation } from "@/hooks/use-translation";
 import { summarizeReleaseNotes } from "@/lib/mate-release-summary";
 import {
   dismissMateUpdateBanner,
+  getLocalDateKey,
+  type MateUpdateDismissState,
   shouldShowMateUpdateBanner,
 } from "@/lib/mate-update-dismiss";
 import { isMateUpdateAvailable } from "@/lib/mate-version";
+
+const DISMISS_EVENT = "voltflow:mate-update-dismiss";
+let sessionDismissal: MateUpdateDismissState | null = null;
+
+function subscribeToDismissal(onChange: () => void) {
+  window.addEventListener("storage", onChange);
+  window.addEventListener(DISMISS_EVENT, onChange);
+  window.addEventListener("focus", onChange);
+  return () => {
+    window.removeEventListener("storage", onChange);
+    window.removeEventListener(DISMISS_EVENT, onChange);
+    window.removeEventListener("focus", onChange);
+  };
+}
 
 /**
  * Dismissible banner when the VoltFlow Mate build on the car is older than the
@@ -23,25 +39,25 @@ export function MateUpdateBanner({
 }) {
   const { t } = useTranslation();
   const { data: release } = useMateReleaseQuery();
-  const [visible, setVisible] = useState(false);
 
   const latestVersion = release?.version ?? null;
   const updateAvailable = isMateUpdateAvailable(installedVersion, latestVersion);
   const releaseSummary = summarizeReleaseNotes(release?.release_notes);
 
-  useEffect(() => {
-    if (!updateAvailable || !latestVersion) {
-      setVisible(false);
-      return;
-    }
-    setVisible(shouldShowMateUpdateBanner(latestVersion));
-  }, [updateAvailable, latestVersion]);
-
+  const visible = useSyncExternalStore(
+    subscribeToDismissal,
+    () => updateAvailable
+      && !(sessionDismissal != null && sessionDismissal.version === latestVersion?.trim()
+        && sessionDismissal.dismissedOn === getLocalDateKey())
+      && shouldShowMateUpdateBanner(latestVersion),
+    () => false,
+  );
   if (!updateAvailable || !latestVersion || !visible) return null;
 
   const handleDismiss = () => {
-    setVisible(false);
+    sessionDismissal = { version: latestVersion.trim(), dismissedOn: getLocalDateKey() };
     dismissMateUpdateBanner(latestVersion);
+    window.dispatchEvent(new Event(DISMISS_EVENT));
   };
 
   return (

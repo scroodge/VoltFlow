@@ -30,6 +30,10 @@ function candidateTime(value: string, locale: string) {
 }
 
 export function TelemetryRecoveryCard({ car }: { car: Car }) {
+  return <TelemetryRecoveryCardForCar key={car.id} car={car} />;
+}
+
+function TelemetryRecoveryCardForCar({ car }: { car: Car }) {
   const qc = useQueryClient();
   const { locale, t } = useTranslation();
   const [pending, startTransition] = useTransition();
@@ -39,8 +43,6 @@ export function TelemetryRecoveryCard({ car }: { car: Car }) {
 
   useEffect(() => {
     let cancelled = false;
-    setLoaded(false);
-    setCandidates([]);
     const load = async () => {
       const result = await listTelemetryRecoveryCandidates({ carId: car.id });
       startTransition(() => {
