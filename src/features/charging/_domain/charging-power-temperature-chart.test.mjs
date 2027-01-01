@@ -8,6 +8,7 @@ test("keeps measured charge power including zero and independently optional batt
     {
       device_time: "2026-11-17T10:02:00.000Z",
       telemetry: { charge_power_kw: 0, battery_temp_c: 31.5 },
+      diplus_ac_status: "on",
     },
     {
       device_time: "2026-11-17T10:01:00.000Z",
@@ -16,13 +17,14 @@ test("keeps measured charge power including zero and independently optional batt
     {
       device_time: "2026-11-17T10:03:00.000Z",
       telemetry: { charge_power_kw: null, battery_temp_c: 32 },
+      diplus_ac_status: false,
     },
   ]);
 
   assert.deepEqual(points, [
-    { time: Date.parse("2026-11-17T10:01:00.000Z"), powerKw: 6.7, batteryTempC: null },
-    { time: Date.parse("2026-11-17T10:02:00.000Z"), powerKw: 0, batteryTempC: 31.5 },
-    { time: Date.parse("2026-11-17T10:03:00.000Z"), powerKw: null, batteryTempC: 32 },
+    { time: Date.parse("2026-11-17T10:01:00.000Z"), powerKw: 6.7, batteryTempC: null, acOn: null },
+    { time: Date.parse("2026-11-17T10:02:00.000Z"), powerKw: 0, batteryTempC: 31.5, acOn: true },
+    { time: Date.parse("2026-11-17T10:03:00.000Z"), powerKw: null, batteryTempC: 32, acOn: false },
   ]);
 });
 
@@ -43,6 +45,6 @@ test("drops invalid timestamps and impossible negative charging power without fa
   ]);
 
   assert.deepEqual(points, [
-    { time: Date.parse("2026-11-17T10:01:00.000Z"), powerKw: null, batteryTempC: 26 },
+    { time: Date.parse("2026-11-17T10:01:00.000Z"), powerKw: null, batteryTempC: 26, acOn: null },
   ]);
 });
